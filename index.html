@@ -1,0 +1,2052 @@
+import { useState, useMemo } from "react";
+import * as XLSX from "xlsx";
+import {
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
+  ResponsiveContainer, ReferenceLine, Cell, LineChart, Line, Legend
+} from "recharts";
+
+// ── TARIFF BANDS — ARERA (lun-ven / sab / dom+festivi) ──────────────────────
+// F1: lun-ven 08:00-19:00 (esclusi festivi)
+// F2: lun-ven 07:00-08:00 e 19:00-23:00 + sabato 07:00-23:00 (esclusi festivi)
+// F3: domenica, festivi nazionali, fasce notturne (00-07 e 23-24) tutti i giorni
+
+const FESTIVI_IT = new Set([
+  "2024-01-01","2024-01-06","2024-03-31","2024-04-01","2024-04-25",
+  "2024-05-01","2024-06-02","2024-08-15","2024-11-01","2024-12-08","2024-12-25","2024-12-26",
+  "2025-01-01","2025-01-06","2025-04-20","2025-04-21","2025-04-25",
+  "2025-05-01","2025-06-02","2025-08-15","2025-11-01","2025-12-08","2025-12-25","2025-12-26",
+  "2026-01-01","2026-01-06","2026-04-05","2026-04-06","2026-04-25",
+  "2026-05-01","2026-06-02","2026-08-15","2026-11-01","2026-12-08","2026-12-25","2026-12-26",
+  "2027-01-01","2027-01-06","2027-03-28","2027-03-29","2027-04-25",
+  "2027-05-01","2027-06-02","2027-08-15","2027-11-01","2027-12-08","2027-12-25","2027-12-26",
+]);
+
+// dateArg: stringa "YYYY-MM-DD" oppure oggetto Date JS (opzionale).
+// Senza dateArg si applica l'approssimazione feriale (compatibilità con chiamate generiche/tabelle).
+function getFascia(h, dateArg) {
+  if (dateArg !== undefined) {
+    let ds, wd;
+    if (typeof dateArg === "string") {
+      ds = dateArg;
+      wd = new Date(dateArg + "T12:00:00").getDay();
+    } else {
+      ds = `${dateArg.getFullYear()}-${String(dateArg.getMonth()+1).padStart(2,"0")}-${String(dateArg.getDate()).padStart(2,"0")}`;
+      wd = dateArg.getDay();
+    }
+    if (FESTIVI_IT.has(ds) || wd === 0) return "F3";        // festivo / domenica
+    if (wd === 6) return (h >= 7 && h < 23) ? "F2" : "F3"; // sabato
+  }
+  // lun-ven (o chiamata legacy senza data)
+  if (h >= 8 && h < 19)  return "F1";
+  if ((h >= 7 && h < 8) || (h >= 19 && h < 23)) return "F2";
+  return "F3";
+}
+
+const FASCIA_COLOR = { F1: "#ef4444", F2: "#f59e0b", F3: "#22c55e" };
+const FASCIA_BG    = { F1: "#fef2f2", F2: "#fffbeb", F3: "#f0fdf4" };
+const FASCIA_LABEL = { F1: "Diurna", F2: "Intermedia", F3: "Notturna" };
+
+// ── EVENT TAXONOMY ──────────────────────────────────────────────────────────
+const EV_COLOR = {
+  contemporaneita:     "#f97316",
+  avviamento_motore:   "#8b5cf6",
+  avviamento_pompa:    "#06b6d4",
+  avviamento_compressore: "#0ea5e9",
+  picco_anomalo:       "#ef4444",
+};
+const EV_LABEL = {
+  contemporaneita:     "Contemporaneità",
+  avviamento_motore:   "Avv. motore",
+  avviamento_pompa:    "Avv. pompa",
+  avviamento_compressore: "Avv. compressore",
+  picco_anomalo:       "Picco anomalo",
+};
+
+// ── STRUCTURE TYPES (multi-settore) ─────────────────────────────────────────
+const STRUCTS = {
+  hotel:      { label: "Hotel",          icon: "🏨" },
+  agriturismo:{ label: "Agriturismo",    icon: "🌾" },
+  bb:         { label: "B&B",            icon: "🏡" },
+  resort:     { label: "Resort",         icon: "🏖️" },
+  ristorante: { label: "Ristorante",     icon: "🍽️" },
+  pizzeria:   { label: "Pizzeria",       icon: "🍕" },
+  bar:        { label: "Bar",            icon: "☕" },
+  manifatturiero:{ label:"Manifatturiero",icon:"🏭" },
+  agrario:    { label: "Agrario",        icon: "🌾" },
+  altro:      { label: "Altro",          icon: "⚡" },
+};
+
+// ── CRITICALITY SCORE ────────────────────────────────────────────────────────
+function critScore(peaks, ramps, slot) {
+  const pk = peaks.filter(p => p.quarterKey === slot);
+  const rm = ramps.filter(r => r.quarterKey === slot);
+  let score = 0;
+  pk.forEach(p => {
+    score += p.isRecurring ? 3 : 1;
+    score += p.isTop5pct ? 2 : 0;
+    const f = getFascia(parseInt(slot));
+    score += f === "F1" ? 2 : f === "F2" ? 1 : 0;
+  });
+  rm.forEach(r => {
+    score += r.isRecurring ? 2 : 1;
+    score += r.eventType === "avviamento_motore" ? 1 : 0;
+  });
+  return score;
+}
+
+function scoreColor(s) {
+  if (s >= 8) return "#dc2626";
+  if (s >= 5) return "#f97316";
+  if (s >= 2) return "#f59e0b";
+  return "#22c55e";
+}
+function scoreLabel(s) {
+  if (s >= 8) return "CRITICA";
+  if (s >= 5) return "ALTA";
+  if (s >= 2) return "MEDIA";
+  return "BASSA";
+}
+
+// ── AUTO-GENERATE OPTIMIZATION ACTIONS (generico, multi-settore) ───────────
+function generateActions(analysis, contractedPower, structType, pun) {
+  if (!analysis) return [];
+  const { peaks, rampEvents, clusters, maxQuarter, baseload } = analysis;
+  const actions = [];
+
+  const upc = contractedPower && parseFloat(contractedPower) > 0
+    ? (maxQuarter / parseFloat(contractedPower)) * 100 : null;
+
+  // Recurring clusters in F1
+  const f1Clusters = clusters.filter(cl => getFascia(parseInt(cl[0])) === "F1");
+  if (f1Clusters.length > 0) {
+    f1Clusters.forEach(cl => {
+      const punNote = pun ? ` Il differenziale PUN F1–F3 è ${(pun.F1 - pun.F3).toFixed(2)} €/MWh: ogni kWh spostato in F3 vale circa ${((pun.F1 - pun.F3) / 1000).toFixed(4)} €.` : "";
+      actions.push({
+        priority: 1,
+        impact: "ALTO",
+        fascia: "F1",
+        category: "⏰ Sfasamento orario",
+        title: `Spostare picchi ricorrenti ${cl[0]}–${cl[cl.length - 1]} fuori F1 (Diurna)`,
+        detail: `Cluster di ${cl.length} quarti d'ora con picchi ricorrenti in fascia Diurna (F1). Anticipa o posticipa i processi coinvolti in F2/F3 per ridurre il picco contrattuale e abbattere il costo energetico.${punNote}`,
+        savings: "★★★",
+        effort: "Medio",
+      });
+    });
+  }
+
+  // Recurring clusters in F2
+  const f2Clusters = clusters.filter(cl => getFascia(parseInt(cl[0])) === "F2");
+  if (f2Clusters.length > 0) {
+    f2Clusters.forEach(cl => {
+      actions.push({
+        priority: 2,
+        impact: "MEDIO",
+        fascia: "F2",
+        category: "⏰ Sfasamento orario",
+        title: `Ottimizzare avvii ${cl[0]}–${cl[cl.length - 1]} (F2)`,
+        detail: `Cluster in fascia intermedia. Valuta la possibilità di spostare in F3 (fuori picco) per massimizzare il risparmio.`,
+        savings: "★★",
+        effort: "Medio",
+      });
+    });
+  }
+
+  // Motor starts → soft starter
+  const motorStarts = rampEvents.filter(r => r.eventType === "avviamento_motore" && r.isRecurring);
+  if (motorStarts.length > 0) {
+    const slots = [...new Set(motorStarts.map(r => r.quarterKey))].slice(0, 3).join(", ");
+    actions.push({
+      priority: 1,
+      impact: "ALTO",
+      fascia: getFascia(parseInt(motorStarts[0].quarterKey)),
+      category: "⚙️ Avviamenti motori",
+      title: `Soft starter / inverter su avviamenti ricorrenti (${slots})`,
+      detail: `Rilevati ${motorStarts.length} avviamenti bruschi di motori. L'installazione di soft starter o inverter riduce il picco di spunta del 30–60%, abbatte stress meccanico e allunga la vita utile delle macchine.`,
+      savings: "★★★",
+      effort: "Alto",
+    });
+  }
+
+  // Pump starts
+  const pumpStarts = rampEvents.filter(r => r.eventType === "avviamento_pompa" && r.isRecurring);
+  if (pumpStarts.length > 0) {
+    actions.push({
+      priority: 2,
+      impact: "MEDIO",
+      fascia: getFascia(parseInt(pumpStarts[0].quarterKey)),
+      category: "⚙️ Avviamenti motori",
+      title: `Sfalsare avvii pompe ricorrenti (${pumpStarts.length} eventi)`,
+      detail: `Avviamenti di pompe simultanei rilevati. Introduci un delay casuale (30–90 s) o sequenziale tra le pompe per eliminare i picchi di contemporaneità.`,
+      savings: "★★",
+      effort: "Basso",
+    });
+  }
+
+  // High UPC
+  if (upc !== null && upc > 90) {
+    actions.push({
+      priority: 1,
+      impact: "CRITICO",
+      fascia: "F1",
+      category: "⚡ Potenza contrattuale",
+      title: `UPC al ${upc.toFixed(0)}% — rischio penali supero`,
+      detail: `Il picco massimo è al ${upc.toFixed(0)}% della potenza contrattuale. Implementa un demand limiter hardware (Carel, Eliwell) con shedding automatico al 90% del contratto per evitare penali.`,
+      savings: "★★★",
+      effort: "Medio",
+    });
+  } else if (upc !== null && upc < 60) {
+    actions.push({
+      priority: 3,
+      impact: "BASSO",
+      fascia: "F3",
+      category: "💰 Contratto",
+      title: `UPC al ${upc.toFixed(0)}% — potenza contrattuale sovradimensionata`,
+      detail: `Il picco massimo utilizza solo il ${upc.toFixed(0)}% della potenza disponibile. Verifica con il distributore la possibilità di ridurre la potenza contrattuale e abbattere la quota fissa in bolletta.`,
+      savings: "★★",
+      effort: "Basso",
+    });
+  }
+
+  // High baseload
+  const avgAll = parseFloat(analysis.avg);
+  const bl = parseFloat(baseload);
+  if (bl > avgAll * 0.5) {
+    actions.push({
+      priority: 2,
+      impact: "MEDIO",
+      fascia: "F3",
+      category: "🌙 Baseload notturno",
+      title: `Baseload elevato (${bl.toFixed(1)} kW) — audit stand-by`,
+      detail: `Il consumo di fondo è pari al ${((bl / avgAll) * 100).toFixed(0)}% della potenza media. Esegui un audit notturno per identificare carichi in stand-by, illuminazioni dimenticate, frigoriferi mal regolati o UPS sovradimensionati.`,
+      savings: "★★",
+      effort: "Basso",
+    });
+  }
+
+  // Isolated peaks in F1 → demand limiter
+  const isoF1 = peaks.filter(p => p.isIsolated && getFascia(parseInt(p.quarterKey)) === "F1");
+  if (isoF1.length > 3) {
+    actions.push({
+      priority: 2,
+      impact: "MEDIO",
+      fascia: "F1",
+      category: "📊 Demand management",
+      title: `${isoF1.length} picchi isolati in F1 — demand limiter`,
+      detail: `Picchi sporadici ma frequenti in fascia di punta. Un demand limiter con load shedding automatico può tagliare questi picchi senza impatto operativo significativo.`,
+      savings: "★★",
+      effort: "Medio",
+    });
+  }
+
+  // Contemporaneity
+  const contemp = rampEvents.filter(r => r.eventType === "contemporaneita" && r.isRecurring);
+  if (contemp.length > 0) {
+    const slots = [...new Set(contemp.map(r => r.quarterKey))].slice(0, 3).join(", ");
+    actions.push({
+      priority: 2,
+      impact: "ALTO",
+      fascia: getFascia(parseInt(contemp[0].quarterKey)),
+      category: "🔀 Contemporaneità carichi",
+      title: `Sfasare avvii contemporanei ricorrenti (${slots})`,
+      detail: `Rilevata accensione simultanea ricorrente di più carichi. Implementa un BMS o relè temporizzati con delay 5–15 min tra i carichi per eliminare la contemporaneità.`,
+      savings: "★★★",
+      effort: "Basso",
+    });
+  }
+
+  // Structure-specific extras
+  if (structType === "hotel" || structType === "resort") {
+    actions.push({
+      priority: 3, impact: "MEDIO", fascia: "F1", category: "🏨 Specifico struttura",
+      title: "BMS per demand control distribuito su piani/zone",
+      detail: "Implementa un sistema BMS (Modbus/BACnet) con demand control per gestire i carichi per piano. Il setpoint shift HVAC +1°C in F1 riduce il picco senza impatto comfort.",
+      savings: "★★★", effort: "Alto",
+    });
+  }
+  if (structType === "ristorante" || structType === "pizzeria") {
+    actions.push({
+      priority: 2, impact: "MEDIO", fascia: "F1", category: "🍽️ Specifico struttura",
+      title: "Pre-riscaldo celle e forni in F3 (prima delle 08:00)",
+      detail: "Anticipa il pre-riscaldo dei forni e il pre-raffreddamento delle celle frigo in fascia F3 (ore 06:00–08:00). Risparmio stimato 15–25% sul costo energetico dei picchi di avvio.",
+      savings: "★★", effort: "Basso",
+    });
+  }
+  if (structType === "agrario" || structType === "agriturismo") {
+    actions.push({
+      priority: 2, impact: "ALTO", fascia: "F1", category: "🌾 Specifico struttura",
+      title: "Irrigazione e essiccatoi in F3 con FV in autoproduzione",
+      detail: "Sposta cicli di irrigazione e avvio essiccatoi in F3 o nelle fasce di picco FV (10:00–16:00) per massimizzare l'autoconsumo e ridurre il prelievo dalla rete in F1.",
+      savings: "★★★", effort: "Basso",
+    });
+  }
+
+  return actions.sort((a, b) => a.priority - b.priority || b.savings.length - a.savings.length);
+}
+
+// Mese passato (concluso) o mese corrente?
+function isPastMonth(month, year) {
+  const now = new Date();
+  return year < now.getFullYear() || (year === now.getFullYear() && month < now.getMonth() + 1);
+}
+
+function parseItalianFloat(s) {
+  if (s == null) return NaN;
+  return parseFloat(String(s).replace(",", ".").trim());
+}
+
+// Processa righe già estratte nel formato distributore IT
+// (array di array: [dateStr, kWhStr, tipo, fascia])
+// e restituisce il risultato finale dell'analisi completa.
+function parseDistributoreRows(dataRows, fileName) {
+  const getWD = (d, mo, y) => { const w = new Date(y, mo-1, d).getDay(); return w===0?6:w-1; };
+  const WD = ["Lunedì","Martedì","Mercoledì","Giovedì","Venerdì","Sabato","Domenica"];
+
+  let baseYear = 2026, baseMonth = 6;
+  const dm = dataRows[0][0].match(/^(\d{4})\/(\d{2})\/(\d{2})/);
+  if (dm) { baseYear = +dm[1]; baseMonth = +dm[2]; }
+
+  const dbd = {};
+  const allC = [];
+  dataRows.forEach(row => {
+    const m = String(row[0]).match(/^(\d{4})\/(\d{2})\/(\d{2})\s+(\d{1,2}):(\d{2})/);
+    if (!m) return;
+    const dom = +m[3], h = +m[4], min = +m[5];
+    const v = parseItalianFloat(row[1]);
+    if (isNaN(v) || v < 0) return;
+    const fasciaRaw = row[3] ? String(row[3]).trim() : null;
+    const fascia = fasciaRaw && /^F[123]$/.test(fasciaRaw) ? fasciaRaw : getFascia(h);
+    const qKey = `${String(h).padStart(2,"0")}:${String(min).padStart(2,"0")}`;
+    if (!dbd[dom]) dbd[dom] = [];
+    dbd[dom].push({ hour: h+min/60, hourLabel:`${h}:${String(min).padStart(2,"0")}`, quarterKey: qKey, consumption: v, fascia });
+    allC.push(v);
+  });
+
+  const dailyProfiles = [];
+  Object.keys(dbd).map(Number).sort((a,b)=>a-b).forEach(dn => {
+    const dateISO = `${baseYear}-${String(baseMonth).padStart(2,"0")}-${String(dn).padStart(2,"0")}`;
+    dailyProfiles.push({ dayOfMonth: dn, dateStr: `${String(dn).padStart(2,"0")}/${String(baseMonth).padStart(2,"0")}/${baseYear}`, dateISO, weekday: WD[getWD(dn, baseMonth, baseYear)], data: dbd[dn].sort((a,b)=>a.hour-b.hour) });
+  });
+
+  return buildAnalysis(dailyProfiles, allC, baseMonth, baseYear);
+}
+
+// Costruisce l'oggetto analisi completo da dailyProfiles + allC
+function buildAnalysis(dailyProfiles, allC, baseMonth, baseYear) {
+  if (!allC.length) throw new Error("Nessun dato di consumo trovato nel file.");
+
+  const slotStats = {};
+  dailyProfiles.forEach(day => day.data.forEach(item => {
+    if (!slotStats[item.quarterKey]) slotStats[item.quarterKey] = { values: [] };
+    slotStats[item.quarterKey].values.push(item.consumption);
+  }));
+  Object.keys(slotStats).forEach(k => {
+    const vs = slotStats[k].values.filter(v=>v>0);
+    if (!vs.length) { slotStats[k].mean=0; slotStats[k].std=0; return; }
+    const mean = vs.reduce((a,b)=>a+b,0)/vs.length;
+    slotStats[k].mean = mean;
+    slotStats[k].std = Math.sqrt(vs.reduce((s,v)=>s+(v-mean)**2,0)/vs.length);
+  });
+
+  const sorted = [...allC].sort((a,b)=>a-b);
+  const avg = allC.reduce((a,b)=>a+b,0)/allC.length;
+  const p95 = sorted[Math.floor(sorted.length*0.95)]||0;
+  const baseload = sorted[Math.floor(sorted.length*0.1)];
+  const maxQ = Math.max(...allC);
+  const threshold = avg+2*Math.sqrt(allC.reduce((s,v)=>s+(v-avg)**2,0)/allC.length);
+
+  const peaks = [];
+  dailyProfiles.forEach(day => day.data.forEach((item, idx) => {
+    const st = slotStats[item.quarterKey];
+    if (!st||st.mean===0) return;
+    const ratio = item.consumption/st.mean;
+    if (ratio<1.30&&item.consumption<p95) return;
+    const prev = day.data[idx-1], next = day.data[idx+1];
+    peaks.push({
+      day: day.dayOfMonth, dayKey: "day_"+day.dayOfMonth, weekday: day.weekday, dateISO: day.dateISO,
+      quarterKey: item.quarterKey, hourLabel: item.hourLabel, hour: item.hour,
+      consumption: item.consumption, meanSlot: st.mean,
+      pctAboveMean: parseFloat(((item.consumption-st.mean)/st.mean*100).toFixed(1)),
+      isTop5pct: item.consumption>=p95, is30pct: ratio>=1.30,
+      isIsolated: (!prev||prev.consumption<item.consumption*0.7)&&(!next||next.consumption<item.consumption*0.7),
+      isRecurring: false,
+      prevIncrPct: prev&&prev.consumption>0?parseFloat(((item.consumption-prev.consumption)/prev.consumption*100).toFixed(1)):0,
+    });
+  }));
+  const slotPkCount = {};
+  peaks.forEach(p => { slotPkCount[p.quarterKey]=(slotPkCount[p.quarterKey]||0)+1; });
+  peaks.forEach(p => { if (slotPkCount[p.quarterKey]>=2) p.isRecurring=true; });
+  peaks.sort((a,b)=>b.pctAboveMean-a.pctAboveMean);
+
+  const rampEvents = [];
+  dailyProfiles.forEach(day => day.data.forEach((item, idx) => {
+    if (idx===0) return;
+    const prev = day.data[idx-1];
+    if (!prev||prev.consumption===0) return;
+    const inc = (item.consumption-prev.consumption)/prev.consumption*100;
+    if (inc<20) return;
+    const next = day.data[idx+1];
+    const rapid = next&&next.consumption<item.consumption*0.85;
+    const delta = item.consumption-prev.consumption;
+    let et = "contemporaneita";
+    if (rapid) { et = delta>avg*0.5?"avviamento_motore":delta>avg*0.25?"avviamento_pompa":"avviamento_compressore"; }
+    rampEvents.push({ day: day.dayOfMonth, dayKey:"day_"+day.dayOfMonth, weekday: day.weekday, dateISO: day.dateISO, quarterKey: item.quarterKey, hourLabel: item.hourLabel, hour: item.hour, consumption: item.consumption, prevConsumption: prev.consumption, incrPct: parseFloat(inc.toFixed(1)), delta: parseFloat(delta.toFixed(3)), eventType: et, rapidReturn: rapid, isRecurring: false });
+  }));
+  const rampSlot = {};
+  rampEvents.forEach(e => { rampSlot[e.quarterKey]=(rampSlot[e.quarterKey]||0)+1; });
+  rampEvents.forEach(e => { if (rampSlot[e.quarterKey]>=2) e.isRecurring=true; });
+  rampEvents.sort((a,b)=>b.incrPct-a.incrPct);
+
+  const recurSlots = [...new Set(peaks.filter(p=>p.isRecurring).map(p=>p.quarterKey))].sort();
+  const clusters = []; let cur = [];
+  recurSlots.forEach(slot => {
+    if (!cur.length) { cur.push(slot); return; }
+    const last = cur[cur.length-1];
+    const [lh,lm]=last.split(":").map(Number),[sh,sm]=slot.split(":").map(Number);
+    if ((sh*60+sm)-(lh*60+lm)<=60) cur.push(slot);
+    else { clusters.push([...cur]); cur=[slot]; }
+  });
+  if (cur.length) clusters.push(cur);
+
+  const hourlyMap = {};
+  dailyProfiles.forEach(day => day.data.forEach(item => {
+    if (!hourlyMap[item.quarterKey]) hourlyMap[item.quarterKey]={slot:item.quarterKey,values:[],fascia:getFascia(parseInt(item.quarterKey))};
+    hourlyMap[item.quarterKey].values.push(item.consumption);
+  }));
+  const avgProfile = Object.values(hourlyMap).map(s=>({
+    slot: s.slot,
+    avg: parseFloat((s.values.reduce((a,b)=>a+b,0)/s.values.length).toFixed(3)),
+    max: parseFloat(Math.max(...s.values).toFixed(3)),
+    fascia: s.fascia,
+  })).sort((a,b)=>a.slot.localeCompare(b.slot));
+
+  return {
+    avg: avg.toFixed(3), baseload: baseload.toFixed(3), max: maxQ.toFixed(3),
+    maxQuarter: maxQ, p95: p95.toFixed(3), threshold: threshold.toFixed(3),
+    numDays: dailyProfiles.length, peaks, rampEvents, clusters,
+    slotStats, avgProfile, dailyProfiles,
+    peakCount: peaks.length, rampCount: rampEvents.length,
+    baseMonth, baseYear,
+  };
+}
+
+// ── FILE PARSER ─────────────────────────────────────────────────────────────
+// Formati supportati:
+//   A) Distributore IT — HTML-as-XLS o CSV  (YYYY/MM/DD HH:MM | kWh,ddd | tipo | fascia)
+//   B) Verticale generico  (data ; consumo ; ...) — oraria/quartoraria
+//   C) Orizzontale quartorario  (data | 96 colonne kWh)
+//   D) Orizzontale orario       (data | 24 colonne kWh)
+
+// Legge un file HTML-as-XLS (distributore IT: <table> con 4 colonne)
+// e restituisce array di array come se fosse CSV già splittato.
+function parseHtmlTable(htmlText) {
+  try {
+    const doc = new DOMParser().parseFromString(htmlText, "text/html");
+    const rows = Array.from(doc.querySelectorAll("table tr"));
+    return rows.map(tr =>
+      Array.from(tr.querySelectorAll("td,th")).map(cell => cell.textContent.trim())
+    ).filter(r => r.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+async function parseEnergyFile(file) {
+  let rawRows;
+  const nameLC = file.name.toLowerCase();
+
+  // Rileva se il file è HTML mascherato da .xls (distributore IT "Sintesi per misuratore")
+  if (nameLC.endsWith(".xls") || nameLC.endsWith(".xlsx")) {
+    const text = await file.text().catch(() => null);
+    if (text) {
+      const trimmed = text.replace(/^\uFEFF/, "").trimStart();
+      if (trimmed.startsWith("<html") || trimmed.startsWith("<HTML")) {
+        // È HTML — parsiamo come tabella
+        rawRows = parseHtmlTable(trimmed);
+        // La prima riga è l'header; le successive contengono i dati
+        // Layout: [Data, Energia (kWh), Tipo misura, Fascia]
+        // Processa direttamente come formato A (distributore IT)
+        const dataRows = rawRows.filter(r => r.length >= 2 && /^\d{4}\/\d{2}\/\d{2}/.test(r[0]));
+        if (dataRows.length > 0) {
+          // Inject into the standard distributor-IT branch by re-using the same logic
+          return parseDistributoreRows(dataRows, file.name);
+        }
+      }
+    }
+    // Vero binario XLS/XLSX — usa XLSX.js
+    const fileData = await file.arrayBuffer();
+    const wb = XLSX.read(fileData, { type: "array" });
+    rawRows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1 });
+  } else if (nameLC.endsWith(".csv")) {
+    const text = (await file.text()).replace(/^\uFEFF/, "");
+    const lines = text.split("\n").filter(l => l.trim());
+    const firstData = lines[1] || lines[0];
+    const sep = (firstData.split(";").length > firstData.split(",").length) ? ";" : ",";
+    rawRows = lines.map(line => {
+      const values = []; let cur = ""; let inQ = false;
+      for (const ch of line) {
+        if (ch === '"') { inQ = !inQ; }
+        else if (ch === sep && !inQ) { values.push(cur.trim()); cur = ""; }
+        else { cur += ch; }
+      }
+      values.push(cur.trim());
+      return values;
+    });
+  } else {
+    const fileData = await file.arrayBuffer();
+    const wb = XLSX.read(fileData, { type: "array" });
+    rawRows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1 });
+  }
+
+  const rows = rawRows.slice(1).filter(r => r && r.length > 0 && r[0]);
+  const numCols = rows[0]?.length || 0;
+  const dailyProfiles = [];
+  const allConsumptions = [];
+  let baseMonth = 3, baseYear = 2026;
+
+  const getWD = (d, mo, y) => { const w = new Date(y, mo - 1, d).getDay(); return w === 0 ? 6 : w - 1; };
+  const WD = ["Lunedì","Martedì","Mercoledì","Giovedì","Venerdì","Sabato","Domenica"];
+
+  const firstCell = String(rows[0]?.[0] || "");
+  const isDistributoreIT = /^\d{4}\/\d{2}\/\d{2}/.test(firstCell);
+
+  if (isDistributoreIT) {
+    const dm = firstCell.match(/^(\d{4})\/(\d{2})\/(\d{2})/);
+    if (dm) { baseYear = +dm[1]; baseMonth = +dm[2]; }
+
+    const dbd = {};
+    rows.forEach(row => {
+      const dts = String(row[0] || "");
+      const dateM = dts.match(/^(\d{4})\/(\d{2})\/(\d{2})\s+(\d{1,2}):(\d{2})/);
+      if (!dateM) return;
+      const [, yr, mo, dd, hh, mm] = dateM;
+      const dom = +dd, h = +hh, min = +mm;
+      const v = parseItalianFloat(row[1]);
+      if (isNaN(v) || v < 0) return;
+      const fasciaRaw = row[3] ? String(row[3]).trim() : null;
+      const fascia = fasciaRaw && /^F[123]$/.test(fasciaRaw) ? fasciaRaw : getFascia(h);
+      const qKey = `${String(h).padStart(2,"0")}:${String(min).padStart(2,"0")}`;
+      if (!dbd[dom]) dbd[dom] = [];
+      dbd[dom].push({ hour: h + min / 60, hourLabel: `${h}:${String(min).padStart(2,"0")}`, quarterKey: qKey, consumption: v, fascia });
+      allConsumptions.push(v);
+    });
+    Object.keys(dbd).map(Number).sort((a, b) => a - b).forEach(dn => {
+      const dateISO = `${baseYear}-${String(baseMonth).padStart(2,"0")}-${String(dn).padStart(2,"0")}`;
+      dailyProfiles.push({ dayOfMonth: dn, dateStr: `${String(dn).padStart(2,"0")}/${String(baseMonth).padStart(2,"0")}/${baseYear}`, dateISO, weekday: WD[getWD(dn, baseMonth, baseYear)], data: dbd[dn].sort((a, b) => a.hour - b.hour) });
+    });
+
+  } else if (numCols > 5) {
+    const isQuarterly = numCols > 30 && numCols <= 100;
+    if (rows[0]?.[0]) {
+      const m = String(rows[0][0]).match(/(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/);
+      if (m) { baseMonth = +m[2]; baseYear = +m[3]; if (baseYear < 100) baseYear += 2000; }
+    }
+    rows.forEach((row, ri) => {
+      if (!row[0]) return;
+      const ds = String(row[0]);
+      let dom = ri + 1;
+      const dm = ds.match(/(\d{1,2})[\/\-\.]/); if (dm) dom = +dm[1];
+      const dateISO = `${baseYear}-${String(baseMonth).padStart(2,"0")}-${String(dom).padStart(2,"0")}`;
+      const dc = [];
+      if (isQuarterly) {
+        for (let h = 0; h < 24; h++) for (let q = 0; q < 4; q++) {
+          const v = parseItalianFloat(row[h * 4 + q + 1]);
+          if (!isNaN(v) && v >= 0) {
+            dc.push({ hour: h + q * 0.25, hourLabel: `${h}:${q === 0 ? "00" : q * 15}`, quarterKey: `${String(h).padStart(2,"0")}:${String(q*15).padStart(2,"0")}`, consumption: v });
+            if (v > 0) allConsumptions.push(v);
+          }
+        }
+      } else {
+        for (let h = 0; h < 24; h++) {
+          const v = parseItalianFloat(row[h + 1]);
+          if (!isNaN(v)) { dc.push({ hour: h, hourLabel: `${h}:00`, quarterKey: `${String(h).padStart(2,"0")}:00`, consumption: v }); if (v > 0) allConsumptions.push(v); }
+        }
+      }
+      if (dc.length) dailyProfiles.push({ dayOfMonth: dom, dateStr: ds, dateISO, weekday: WD[getWD(dom, baseMonth, baseYear)], data: dc });
+    });
+
+  } else {
+    if (rows[0]?.[0]) {
+      const m = String(rows[0][0]).match(/(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/);
+      if (m) { baseMonth = +m[2]; baseYear = +m[3]; if (baseYear < 100) baseYear += 2000; }
+    }
+    const dbd = {};
+    rows.forEach((row, idx) => {
+      const dts = String(row[0] || "");
+      let v = null;
+      for (let i = 1; i < row.length; i++) { const pv = parseItalianFloat(row[i]); if (!isNaN(pv) && pv >= 0) { v = pv; break; } }
+      if (v === null) return;
+      const dm = dts.match(/^(\d{1,2})[\/\-\.]/);
+      let dk = dm ? +dm[1] : Math.floor(idx / 96) + 1;
+      const hm = dts.match(/[:\s](\d{1,2}):/); const h = hm ? +hm[1] : idx % 24;
+      const mm2 = dts.match(/:(\d{2}):/); const min = mm2 ? +mm2[1] : 0;
+      if (!dbd[dk]) dbd[dk] = [];
+      dbd[dk].push({ hour: h + min / 60, hourLabel: `${h}:${String(min).padStart(2,"0")}`, quarterKey: `${String(h).padStart(2,"0")}:${String(min).padStart(2,"0")}`, consumption: v });
+      allConsumptions.push(v);
+    });
+    Object.keys(dbd).map(Number).sort((a, b) => a - b).forEach(dn => {
+      const dateISO = `${baseYear}-${String(baseMonth).padStart(2,"0")}-${String(dn).padStart(2,"0")}`;
+      dailyProfiles.push({ dayOfMonth: dn, dateStr: "G." + dn, dateISO, weekday: WD[getWD(dn, baseMonth, baseYear)], data: dbd[dn].sort((a, b) => a.hour - b.hour) });
+    });
+  }
+
+  return buildAnalysis(dailyProfiles, allConsumptions, baseMonth, baseYear);
+}
+
+// ── GME PUN FILE PARSER ─────────────────────────────────────────────────────
+// Supporta il formato ufficiale GME xlsx: Data | Ora | Periodo | €/MWh
+// (anche varianti orarie). Calcola la media ponderata per fascia ARERA
+// (festivi + giorno settimana) sul mese target, con fallback al mese con
+// più dati disponibili se il mese target non è presente nel file.
+async function parsePunGMEFile(file, targetMonth, targetYear) {
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type:"array", raw:false });
+
+  let rows = [];
+  for (const sName of wb.SheetNames) {
+    const raw = XLSX.utils.sheet_to_json(wb.Sheets[sName], { header:1, raw:false });
+    if (raw.length > 3) { rows = raw; break; }
+  }
+  if (!rows.length) throw new Error("File GME vuoto o non riconosciuto.");
+
+  let headerIdx = -1, colDate = -1, colOra = -1, colPeriodo = -1, colPun = -1;
+  for (let i = 0; i < Math.min(8, rows.length); i++) {
+    const r = rows[i].map(c => String(c||"").toLowerCase().trim());
+    const dIdx = r.findIndex(c => c === "data" || c === "date");
+    const oIdx = r.findIndex(c => c === "ora" || c === "hour" || c === "ore");
+    const perIdx = r.findIndex(c => c === "periodo" || c === "period" || c === "quarto");
+    const pIdx = (() => {
+      const exact = r.findIndex(c => c === "€/mwh" || c === "pun");
+      if (exact >= 0) return exact;
+      return r.findIndex(c => c.includes("mwh") || c.includes("€") ||
+        c.includes("pun") || c.includes("prezzo") || c.includes("italia") || c.includes("price"));
+    })();
+    if (dIdx >= 0 && oIdx >= 0 && pIdx >= 0) {
+      headerIdx = i; colDate = dIdx; colOra = oIdx; colPeriodo = perIdx; colPun = pIdx; break;
+    }
+  }
+  if (headerIdx < 0) {
+    headerIdx = 0; colDate = 0; colOra = 1;
+    colPun = rows[1] ? rows[1].length - 1 : 3;
+  }
+  const hasPeriodoCol = colPeriodo >= 0;
+
+  const parseDate = (raw) => {
+    const s = String(raw||"").trim();
+    if (/^\d{8}$/.test(s)) return { m:parseInt(s.slice(4,6)), y:parseInt(s.slice(0,4)), day:parseInt(s.slice(6,8)) };
+    const a = s.match(/^(\d{4})[-\/](\d{2})[-\/](\d{2})/);
+    if (a) return { m:+a[2], y:+a[1], day:+a[3] };
+    const b = s.match(/^(\d{1,2})[-\/\.](\d{1,2})[-\/\.](\d{2,4})/);
+    if (b) return { m:+b[2], y:+b[3]<100?+b[3]+2000:+b[3], day:+b[1] };
+    const d = new Date(s); if (!isNaN(d)) return { m:d.getMonth()+1, y:d.getFullYear(), day:d.getDate() };
+    return null;
+  };
+
+  const byMonth = {};
+  for (let i = headerIdx+1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || !row[colDate]) continue;
+    const dt = parseDate(row[colDate]);
+    if (!dt) continue;
+    const hora = parseInt(String(row[colOra]||"").replace(/\D/g,""));
+    if (isNaN(hora) || hora < 1 || hora > 24) continue;
+    const priceStr = String(row[colPun]??"").trim();
+    if (priceStr === "") continue;
+    const price = parseFloat(priceStr.replace(",",".").replace(/[^\d.\-]/g,""));
+    if (isNaN(price)) continue;
+
+    let h, q, hasQuarterPrecision;
+    if (hasPeriodoCol) {
+      const periodo = parseInt(String(row[colPeriodo]||"").replace(/\D/g,""));
+      if (!isNaN(periodo) && periodo >= 1 && periodo <= 96) {
+        h = Math.floor((periodo-1)/4); q = (periodo-1)%4; hasQuarterPrecision = true;
+      } else { h = hora-1; q = 0; hasQuarterPrecision = false; }
+    } else { h = hora-1; q = 0; hasQuarterPrecision = false; }
+
+    const key = `${dt.m}-${dt.y}`;
+    const isoDate = `${dt.y}-${String(dt.m).padStart(2,"0")}-${String(dt.day||1).padStart(2,"0")}`;
+    const quarterKey = `${String(h).padStart(2,"0")}:${String(q*15).padStart(2,"0")}`;
+    if (!byMonth[key]) byMonth[key] = [];
+    byMonth[key].push({ h, price, isoDate, quarterKey, hasQuarterPrecision });
+  }
+
+  if (!Object.keys(byMonth).length) throw new Error("Nessun dato di prezzo leggibile nel file.");
+
+  const mNames = ["gennaio","febbraio","marzo","aprile","maggio","giugno",
+    "luglio","agosto","settembre","ottobre","novembre","dicembre"];
+  const targetKey = `${targetMonth}-${targetYear}`;
+  let useKey = targetKey;
+  let warnDifferent = false;
+
+  if (!byMonth[targetKey]) {
+    useKey = Object.entries(byMonth).sort((a,b)=>b[1].length-a[1].length)[0][0];
+    warnDifferent = true;
+  }
+  const [useM, useY] = useKey.split("-").map(Number);
+  const periodLabel = `${mNames[useM-1]} ${useY}`;
+
+  const acc = { F1:{sum:0,n:0}, F2:{sum:0,n:0}, F3:{sum:0,n:0} };
+  for (const { h, price, isoDate } of byMonth[useKey]) {
+    const f = getFascia(h, isoDate);
+    acc[f].sum += price; acc[f].n++;
+  }
+
+  const F1 = acc.F1.n > 0 ? parseFloat((acc.F1.sum/acc.F1.n).toFixed(2)) : 0;
+  const F2 = acc.F2.n > 0 ? parseFloat((acc.F2.sum/acc.F2.n).toFixed(2)) : 0;
+  const F3 = acc.F3.n > 0 ? parseFloat((acc.F3.sum/acc.F3.n).toFixed(2)) : 0;
+  const nRows = byMonth[useKey].length;
+
+  const slotPrices = {};
+  let nQuarterPrecision = 0;
+  for (const entry of byMonth[useKey]) {
+    if (entry.hasQuarterPrecision) {
+      slotPrices[`${entry.isoDate}|${entry.quarterKey}`] = entry.price;
+      nQuarterPrecision++;
+    } else {
+      for (let qq = 0; qq < 4; qq++) {
+        const qk = `${String(entry.h).padStart(2,"0")}:${String(qq*15).padStart(2,"0")}`;
+        slotPrices[`${entry.isoDate}|${qk}`] = entry.price;
+      }
+    }
+  }
+  const quarterPrecisionPct = nRows > 0 ? parseFloat((nQuarterPrecision/nRows*100).toFixed(0)) : 0;
+
+  return { F1, F2, F3, period: periodLabel, fonte:"File GME", nRows,
+    nF1:acc.F1.n, nF2:acc.F2.n, nF3:acc.F3.n,
+    slotPrices, quarterPrecisionPct, nSlotPrices: Object.keys(slotPrices).length,
+    warnDifferent, targetPeriod:`${mNames[targetMonth-1]} ${targetYear}` };
+}
+
+// ── MAIN COMPONENT ───────────────────────────────────────────────────────────
+export default function App() {
+  const [analysis, setAnalysis] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [tab, setTab] = useState(0);
+  const [contractedPower, setContractedPower] = useState("");
+  const [structType, setStructType] = useState("hotel");
+  const [fileName, setFileName] = useState(null);
+
+  // PUN — 3 fonti possibili: auto-fetch web, file GME ufficiale, override manuale
+  const [pun, setPun] = useState(null);
+  const [punLoading, setPunLoading] = useState(false);
+  const [punErr, setPunErr] = useState(null);
+  const [punManual, setPunManual] = useState({ F1:"", F2:"", F3:"" });
+  const [punGME, setPunGME] = useState(null);
+  const [punGMELoading, setPunGMELoading] = useState(false);
+  const [punGMEErr, setPunGMEErr] = useState(null);
+
+  // What-if simulator
+  const [whatIfKWh, setWhatIfKWh] = useState(500);
+  const [whatIfFrom, setWhatIfFrom] = useState("F1");
+  const [whatIfTo, setWhatIfTo] = useState("F3");
+
+  // ── LOADS STATE (multi-struttura) ──
+  const defaultLoads = useMemo(() => ({
+    hotel:       [{nome:"Climatizzatori/PDC",tipo:"HVAC",kw:30,pri:1,qty:1},{nome:"Celle frigo cucina",tipo:"Frigo",kw:4,pri:2,qty:2},{nome:"Minibar camere",tipo:"Frigo",kw:0.07,pri:3,qty:30},{nome:"Produzione ACS",tipo:"Termico",kw:15,pri:1,qty:1},{nome:"Illuminazione comuni",tipo:"Elettrico",kw:8,pri:2,qty:1}],
+    agriturismo: [{nome:"Pompe di calore",tipo:"HVAC",kw:8,pri:1,qty:2},{nome:"Celle frigo prodotti",tipo:"Frigo",kw:3,pri:2,qty:1},{nome:"Frigoriferi appart.",tipo:"Frigo",kw:0.15,pri:3,qty:8},{nome:"Impianto irrigazione",tipo:"Pompe",kw:2.2,pri:3,qty:1}],
+    bb:          [{nome:"Split camere",tipo:"HVAC",kw:0.8,pri:1,qty:6},{nome:"Frigorifero cucina",tipo:"Frigo",kw:0.15,pri:2,qty:1},{nome:"Boiler ACS",tipo:"Termico",kw:9,pri:1,qty:1},{nome:"Lavatrice/asciugatrice",tipo:"Elettrico",kw:5.5,pri:3,qty:1}],
+    resort:      [{nome:"VRF/PDC camere&comuni",tipo:"HVAC",kw:50,pri:1,qty:1},{nome:"Pompe piscina",tipo:"Pompe",kw:5.5,pri:2,qty:2},{nome:"Celle frigo F&B",tipo:"Frigo",kw:4,pri:1,qty:4},{nome:"Cucina professionale",tipo:"Termico",kw:30,pri:2,qty:1},{nome:"SPA/saune",tipo:"Termico",kw:9,pri:2,qty:2}],
+    ristorante:  [{nome:"Celle frigo e banchi",tipo:"Frigo",kw:3,pri:1,qty:3},{nome:"Climatizzazione sala",tipo:"HVAC",kw:5,pri:2,qty:2},{nome:"Cucine/forni",tipo:"Termico",kw:20,pri:1,qty:1},{nome:"Lavastoviglie ind.",tipo:"Termico",kw:8,pri:3,qty:1}],
+    pizzeria:    [{nome:"Forno pizza elettrico",tipo:"Termico",kw:12,pri:1,qty:1},{nome:"Celle frigo impasti",tipo:"Frigo",kw:2,pri:2,qty:1},{nome:"Climatizzazione locale",tipo:"HVAC",kw:3,pri:3,qty:1}],
+    bar:         [{nome:"Macchina caffè",tipo:"Termico",kw:3.5,pri:1,qty:1},{nome:"Banco frigo espositivo",tipo:"Frigo",kw:1.2,pri:1,qty:1},{nome:"Frigoriferi bevande",tipo:"Frigo",kw:0.15,pri:2,qty:3},{nome:"Lavastoviglie bicchieri",tipo:"Termico",kw:4,pri:3,qty:1}],
+    manifatturiero:[{nome:"Compressori aria",tipo:"Motori",kw:22,pri:1,qty:2},{nome:"Linee produzione",tipo:"Motori",kw:15,pri:1,qty:3},{nome:"Illuminazione capannone",tipo:"Elettrico",kw:10,pri:2,qty:1}],
+    agrario:     [{nome:"Pompe irrigazione",tipo:"Pompe",kw:2.2,pri:2,qty:3},{nome:"Essiccatoio",tipo:"Termico",kw:30,pri:1,qty:1},{nome:"Ventilazione sili",tipo:"Motori",kw:5,pri:2,qty:2}],
+    altro:       [],
+  }), []);
+
+  const [loads, setLoads] = useState({});
+  const [newLoad, setNewLoad] = useState({ nome: "", tipo: "HVAC", kw: "", qty: 1, pri: 2 });
+
+  // Selettore profilo di carico: tutti i giorni / giorno specifico / per giorno settimana / settimana
+  const [viewMode, setViewMode] = useState("all");
+  const [selectedDay, setSelectedDay] = useState(null);
+  const [highlightedDay, setHighlightedDay] = useState(null);
+  const [selectedWeekday, setSelectedWeekday] = useState("Lunedì");
+  const [showDayModal, setShowDayModal] = useState(false);
+
+  const getLoads = (st) => loads[st] ?? defaultLoads[st] ?? [];
+  const setStructLoads = (st, fn) => setLoads(prev => ({ ...prev, [st]: fn(getLoads(st)) }));
+
+  const tipoOptions = ["HVAC","Frigo","Termico","Elettrico","Pompe","Motori","Generazione"];
+  const priLabels = { 1:"Critica 🔴", 2:"Media 🟡", 3:"Bassa 🟢" };
+  const totalKW = getLoads(structType).reduce((a, l) => a + (l.kw || 0) * (l.qty || 1), 0);
+
+  // ── PUN: priorità manuale > file GME > auto-fetch ──
+  const effectivePun = useMemo(() => {
+    const mF1 = parseFloat(punManual.F1);
+    const mF2 = parseFloat(punManual.F2);
+    const mF3 = parseFloat(punManual.F3);
+    const hasManual = !isNaN(mF1) || !isNaN(mF2) || !isNaN(mF3);
+    if (hasManual) {
+      return {
+        F1: !isNaN(mF1) ? mF1 : (punGME?.F1 || pun?.F1 || 0),
+        F2: !isNaN(mF2) ? mF2 : (punGME?.F2 || pun?.F2 || 0),
+        F3: !isNaN(mF3) ? mF3 : (punGME?.F3 || pun?.F3 || 0),
+        period: punGME?.period || pun?.period || "Manuale",
+        fonte: "Manuale", isManual: true,
+      };
+    }
+    if (punGME) return { ...punGME, isGMEFile: true };
+    return pun;
+  }, [punManual, punGME, pun]);
+
+  const handleFile = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setLoading(true); setError(null);
+    try {
+      const result = await parseEnergyFile(file);
+      setAnalysis(result);
+      setFileName(file.name);
+      setTab(0);
+      // Auto-fetch solo per il mese corrente — i mesi passati richiedono il file GME ufficiale
+      if (!isPastMonth(result.baseMonth, result.baseYear)) {
+        fetchPun(result.baseMonth, result.baseYear);
+      }
+    } catch (err) {
+      setError("Errore parsing: " + err.message);
+    }
+    setLoading(false);
+  };
+
+  const handlePunGMEFile = async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    if (!analysis) return;
+    setPunGMELoading(true); setPunGMEErr(null); setPunGME(null);
+    try {
+      const result = await parsePunGMEFile(file, analysis.baseMonth, analysis.baseYear);
+      setPunGME(result);
+    } catch (err) { setPunGMEErr(err.message); }
+    setPunGMELoading(false);
+  };
+
+  const fetchPun = async (month, year) => {
+    setPunLoading(true); setPunErr(null);
+    const months = ["gennaio","febbraio","marzo","aprile","maggio","giugno","luglio","agosto","settembre","ottobre","novembre","dicembre"];
+    const monthName = months[month - 1];
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-6",
+          max_tokens: 1000,
+          tools: [{ type: "web_search_20250305", name: "web_search" }],
+          messages: [{
+            role: "user",
+            content: `Cerca i prezzi medi mensili PUN MGP del mercato elettrico italiano per ${monthName} ${year}, distinti per fascia oraria F1 (ore 8-19 giorni feriali), F2 (ore 7-8 e 19-23 feriali + sabato) e F3 (notti e domeniche). Fonti attendibili: GME mercatoelettrico.org, ARERA, Gestore Mercati Energetici. Rispondi SOLO con JSON: {"F1":85.23,"F2":72.10,"F3":58.45,"fonte":"GME"} — valori in €/MWh, nessun altro testo.`
+          }]
+        })
+      });
+      const data = await res.json();
+      const txt = (data.content || []).filter(b => b.type === "text").map(b => b.text).join("");
+      const match = txt.match(/\{[^}]*"F1"[^}]*\}/);
+      if (!match) throw new Error("Dati PUN non trovati per il periodo");
+      const parsed = JSON.parse(match[0]);
+      if (!parsed.F1 || !parsed.F2 || !parsed.F3) throw new Error("Valori incompleti");
+      setPun({ ...parsed, period: `${monthName} ${year}` });
+    } catch (e) {
+      setPunErr("PUN non disponibile: " + e.message);
+    }
+    setPunLoading(false);
+  };
+
+  const upc = analysis && contractedPower && parseFloat(contractedPower) > 0
+    ? parseFloat((analysis.maxQuarter / parseFloat(contractedPower) * 100).toFixed(1)) : null;
+
+  // ── Consumo + costo per fascia (classificazione ARERA esatta via dateISO) ──
+  const fasciaConsumption = useMemo(() => {
+    if (!analysis?.dailyProfiles) return { F1:0,F2:0,F3:0,tot:0,costF1:0,costF2:0,costF3:0,totalCost:0 };
+    const r = { F1:0, F2:0, F3:0 };
+    analysis.dailyProfiles.forEach(day => day.data.forEach(item => {
+      const f = getFascia(parseInt(item.quarterKey), day.dateISO);
+      r[f] += item.consumption;
+    }));
+    const tot = r.F1 + r.F2 + r.F3;
+    const ep = effectivePun;
+    const costF1 = ep ? parseFloat((r.F1 * ep.F1 / 1000).toFixed(2)) : 0;
+    const costF2 = ep ? parseFloat((r.F2 * ep.F2 / 1000).toFixed(2)) : 0;
+    const costF3 = ep ? parseFloat((r.F3 * ep.F3 / 1000).toFixed(2)) : 0;
+    return { ...r, tot, costF1, costF2, costF3, totalCost: parseFloat((costF1+costF2+costF3).toFixed(2)) };
+  }, [analysis, effectivePun]);
+
+  // ── Costo preciso — PUN esatto del quarto d'ora (richiede file GME caricato) ──
+  const preciseCostData = useMemo(() => {
+    if (!analysis?.dailyProfiles || !punGME?.slotPrices) return null;
+    let totalCost = 0, matched = 0, fallback = 0;
+    analysis.dailyProfiles.forEach(day => {
+      day.data.forEach(item => {
+        const key = `${day.dateISO}|${item.quarterKey}`;
+        let price = punGME.slotPrices[key];
+        if (price === undefined) {
+          const f = getFascia(parseInt(item.quarterKey), day.dateISO);
+          if (!effectivePun) return;
+          price = effectivePun[f];
+          fallback++;
+        } else {
+          matched++;
+        }
+        totalCost += item.consumption * price / 1000;
+      });
+    });
+    const totSlots = matched + fallback;
+    return {
+      totalCost: parseFloat(totalCost.toFixed(2)),
+      matched, fallback,
+      coverage: totSlots > 0 ? parseFloat((matched/totSlots*100).toFixed(1)) : 0,
+    };
+  }, [analysis, punGME, effectivePun]);
+
+  // ── Rischio Shape — delta tra costo a PUN esatto e costo a media di fascia ──
+  const shapeRisk = useMemo(() => {
+    if (!preciseCostData || !fasciaConsumption.totalCost || !analysis) return null;
+    const delta = preciseCostData.totalCost - fasciaConsumption.totalCost;
+    const pct = fasciaConsumption.totalCost > 0 ? (delta/fasciaConsumption.totalCost*100) : 0;
+    const dailyAvg = delta/analysis.numDays;
+    const annualized = dailyAvg*365;
+    const absPct = Math.abs(pct);
+    let level, color;
+    if (absPct < 5)       { level="BASSO"; color="#16a34a"; }
+    else if (absPct < 15) { level="MEDIO"; color="#d97706"; }
+    else                   { level="ALTO";  color="#dc2626"; }
+    return {
+      delta: parseFloat(delta.toFixed(2)),
+      pct: parseFloat(pct.toFixed(1)),
+      annualized: parseFloat(annualized.toFixed(0)),
+      level, color,
+      direction: delta > 0 ? "sottostima" : "sovrastima",
+    };
+  }, [preciseCostData, fasciaConsumption, analysis]);
+
+  // ── Azioni: generiche multi-settore + injection rischio shape ──
+  const actions = useMemo(() => {
+    const base = generateActions(analysis, contractedPower, structType, effectivePun);
+    if (shapeRisk && shapeRisk.delta > 0 && shapeRisk.level !== "BASSO") {
+      base.unshift({
+        priority: 1,
+        impact: shapeRisk.level === "ALTO" ? "CRITICO" : "ALTO",
+        fascia: "F1",
+        category: "⚖️ Rischio Shape — Contratto",
+        title: `Completare lo sfasamento carichi prima di proporre un contratto PUN-indexed (+€${shapeRisk.delta.toFixed(0)}/mese di rischio)`,
+        detail: `Il profilo di consumo è correlato positivamente con i picchi di prezzo reali: l'esposizione diretta al PUN costerebbe il ${Math.abs(shapeRisk.pct).toFixed(0)}% in più (≈€${Math.abs(shapeRisk.annualized)}/anno) rispetto alla stima a media di fascia, perché i consumi di punta coincidono con la rampa di prezzo diurna/serale. Prima di proporre un contratto spot-exposed, completare lo spostamento dei carichi ancillari (refrigerazione, HVAC, processi rinviabili) fuori dalla finestra di picco prezzo.`,
+        savings: "★★★",
+        effort: "Medio",
+      });
+    }
+    return base;
+  }, [analysis, contractedPower, structType, effectivePun, shapeRisk]);
+
+  // ── Costo per slot (medio periodo) ──
+  const costProfile = useMemo(() => {
+    if (!analysis?.avgProfile || !effectivePun) return [];
+    return analysis.avgProfile.map(slot => ({
+      ...slot,
+      costAvg: parseFloat((slot.avg * effectivePun[slot.fascia] / 1000).toFixed(5)),
+      costMax: parseFloat((slot.max * effectivePun[slot.fascia] / 1000).toFixed(5)),
+    }));
+  }, [analysis, effectivePun]);
+
+  // ── Costo giornaliero stimato (stacked per fascia) ──
+  const dailyCostData = useMemo(() => {
+    if (!analysis?.dailyProfiles || !effectivePun) return [];
+    return analysis.dailyProfiles.map(day => {
+      let totalCost=0, costF1=0, costF2=0, costF3=0, totalKWh=0;
+      day.data.forEach(item => {
+        const f = getFascia(parseInt(item.quarterKey), day.dateISO);
+        const c = item.consumption * effectivePun[f] / 1000;
+        totalCost += c;
+        if (f === "F1") costF1 += c; else if (f === "F2") costF2 += c; else costF3 += c;
+        totalKWh += item.consumption;
+      });
+      return {
+        dayOfMonth: day.dayOfMonth, dayKey: "day_"+day.dayOfMonth, weekday: day.weekday,
+        label: `G.${day.dayOfMonth}`,
+        totalCost: parseFloat(totalCost.toFixed(3)),
+        costF1: parseFloat(costF1.toFixed(3)), costF2: parseFloat(costF2.toFixed(3)), costF3: parseFloat(costF3.toFixed(3)),
+        totalKWh: parseFloat(totalKWh.toFixed(2)),
+        avgCostPerMWh: totalKWh > 0 ? parseFloat((totalCost/totalKWh*1000).toFixed(2)) : 0,
+      };
+    });
+  }, [analysis, effectivePun]);
+
+  // ── Sprechi nascosti — top 10 slot F1 per costo orario ──
+  const hiddenWasteSlots = useMemo(() => {
+    if (!costProfile.length || !analysis || !effectivePun) return [];
+    const totalDailyCost = costProfile.reduce((a,s)=>a+s.costAvg,0);
+    const f3Pun = effectivePun.F3 || 0, f1Pun = effectivePun.F1 || 0;
+    return [...costProfile]
+      .filter(s => s.fascia === "F1" && s.costAvg > 0)
+      .sort((a,b) => b.costAvg - a.costAvg)
+      .slice(0,10)
+      .map(s => ({
+        ...s,
+        pctDailyCost: totalDailyCost > 0 ? parseFloat((s.costAvg/totalDailyCost*100).toFixed(1)) : 0,
+        monthlySaving: parseFloat(((s.avg*(f1Pun-f3Pun)/1000)*analysis.numDays).toFixed(3)),
+      }));
+  }, [costProfile, analysis, effectivePun]);
+
+  // ── Simulatore "e se spostassi..." ──
+  const whatIfSaving = useMemo(() => {
+    if (!effectivePun || !whatIfKWh) return null;
+    const punFrom = effectivePun[whatIfFrom]||0, punTo = effectivePun[whatIfTo]||0;
+    const diff = punFrom - punTo;
+    const kWh = parseFloat(whatIfKWh)||0;
+    if (diff <= 0) return { saving:0, annualized:0, note:`La fascia ${whatIfTo} costa ${Math.abs(diff).toFixed(1)} €/MWh in più di ${whatIfFrom}` };
+    const saving = kWh*diff/1000;
+    return { saving: parseFloat(saving.toFixed(2)), annualized: parseFloat((saving*12).toFixed(2)), perMWh: parseFloat(diff.toFixed(2)), note: null };
+  }, [effectivePun, whatIfKWh, whatIfFrom, whatIfTo]);
+
+  // Criticality per slot
+  const critMap = useMemo(() => {
+    if (!analysis) return [];
+    const allSlots = [...new Set([
+      ...analysis.peaks.map(p => p.quarterKey),
+      ...analysis.rampEvents.map(r => r.quarterKey),
+    ])].sort();
+    return allSlots.map(slot => {
+      const score = critScore(analysis.peaks, analysis.rampEvents, slot);
+      const pkCount = analysis.peaks.filter(p => p.quarterKey === slot).length;
+      const rmCount = analysis.rampEvents.filter(r => r.quarterKey === slot).length;
+      const recurring = analysis.peaks.some(p => p.quarterKey === slot && p.isRecurring) ||
+        analysis.rampEvents.some(r => r.quarterKey === slot && r.isRecurring);
+      const events = [...new Set(analysis.rampEvents.filter(r => r.quarterKey === slot).map(r => r.eventType))];
+      return { slot, score, pkCount, rmCount, recurring, fascia: getFascia(parseInt(slot)), events };
+    }).sort((a, b) => b.score - a.score);
+  }, [analysis]);
+
+  // ── DATI PER SELEZIONE PROFILO DI CARICO ──
+  const DAY_COLORS = useMemo(() => {
+    if (!analysis) return {};
+    const palette=["#ef4444","#f97316","#f59e0b","#eab308","#84cc16","#22c55e","#10b981","#14b8a6","#06b6d4","#0ea5e9","#3b82f6","#6366f1","#8b5cf6","#a855f7","#d946ef","#ec4899","#f43f5e","#b45309","#0f766e","#1d4ed8","#7c3aed","#be185d","#065f46","#92400e"];
+    const m={};
+    analysis.dailyProfiles.forEach((d,i)=>{ m["day_"+d.dayOfMonth]=palette[i%palette.length]; });
+    return m;
+  }, [analysis]);
+
+  const peakSet = useMemo(() => {
+    if (!analysis) return new Set();
+    return new Set(analysis.peaks.map(p => `${p.dayKey}__${p.quarterKey}`));
+  }, [analysis]);
+
+  const rampMap = useMemo(() => {
+    if (!analysis) return {};
+    const m={};
+    analysis.rampEvents.forEach(e => { m[`${e.dayKey}__${e.quarterKey}`]=e.eventType; });
+    return m;
+  }, [analysis]);
+
+  const weeklyAvg = useMemo(() => {
+    if (!analysis) return [];
+    const wk={};
+    analysis.dailyProfiles.forEach(day => {
+      const w=Math.floor((day.dayOfMonth-1)/7)+1;
+      if(!wk[w]) wk[w]={sum:0,cnt:0};
+      const daySum=day.data.reduce((a,i)=>a+i.consumption,0);
+      wk[w].sum+=daySum; wk[w].cnt++;
+    });
+    return Object.keys(wk).map(w=>({week:`Sett. ${w}`,avg:parseFloat((wk[w].sum/wk[w].cnt).toFixed(3))}));
+  }, [analysis]);
+
+  const WD_NAMES = ["Lunedì","Martedì","Mercoledì","Giovedì","Venerdì","Sabato","Domenica"];
+
+  const weekdayData = useMemo(() => {
+    if (!analysis) return {};
+    const byWd={};
+    WD_NAMES.forEach(w=>{ byWd[w]={data:{},days:[]}; });
+    analysis.dailyProfiles.forEach(day => {
+      const dk="day_"+day.dayOfMonth;
+      const wd=day.weekday;
+      if(!byWd[wd]) return;
+      byWd[wd].days.push({dk,dayNum:day.dayOfMonth});
+      day.data.forEach(item => {
+        const k=item.quarterKey;
+        if(!byWd[wd].data[k]) byWd[wd].data[k]={slot:k};
+        byWd[wd].data[k][dk]=item.consumption;
+        if(peakSet.has(`${dk}__${k}`)){ if(!byWd[wd].data[k].__peaks) byWd[wd].data[k].__peaks={}; byWd[wd].data[k].__peaks[dk]=true; }
+        const rt=rampMap[`${dk}__${k}`];
+        if(rt){ if(!byWd[wd].data[k].__ramps) byWd[wd].data[k].__ramps={}; byWd[wd].data[k].__ramps[dk]=rt; }
+      });
+    });
+    Object.keys(byWd).forEach(w=>{
+      byWd[w].chartData=Object.values(byWd[w].data).sort((a,b)=>a.slot.localeCompare(b.slot));
+    });
+    return byWd;
+  }, [analysis, peakSet, rampMap]);
+
+  const TABS = ["📊 Profilo & Picchi", "🎯 Mappa Criticità", "🚀 Piano Ottimizzazione", "🔌 Carichi Struttura"];
+  const T = { bg: "#f0f4f8", card: "#ffffff", border: "#e2e8f0", text: "#0f172a", sub: "#64748b", muted: "#94a3b8", euro: "#1a5276", euroPale: "#eaf4fb", danger:"#dc2626", warn:"#d97706", ok:"#16a34a" };
+
+  // ── UPLOAD SCREEN ────────────────────────────────────────────────────────
+  if (!analysis) {
+    return (
+      <div style={{ minHeight: "100vh", background: "linear-gradient(135deg,#0f172a 0%,#1e293b 60%,#0f2847 100%)", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Segoe UI',system-ui,sans-serif" }}>
+        <div style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.12)", borderRadius: "20px", padding: "48px", maxWidth: "560px", width: "90%", textAlign: "center", backdropFilter: "blur(16px)" }}>
+          <div style={{ fontSize: "52px", marginBottom: "16px" }}>⚡</div>
+          <div style={{ fontSize: "26px", fontWeight: "800", color: "#f8fafc", marginBottom: "8px", letterSpacing: "-0.5px" }}>Energy Optimizer</div>
+          <div style={{ fontSize: "14px", color: "#94a3b8", marginBottom: "36px", lineHeight: "1.6" }}>
+            Carica la curva di carico mensile per ottenere analisi dei picchi, mappa criticità, piano di ottimizzazione e <strong>analisi costi PUN reale</strong>.<br/>
+            <span style={{ fontSize: "12px", color: "#64748b" }}>Formati supportati: CSV distributore IT (YYYY/MM/DD; kWh; fascia) · Excel quartorario (96 col) · verticale orario/quartorario</span>
+          </div>
+          <label style={{ display: "block", cursor: "pointer" }}>
+            <input type="file" accept=".xls,.xlsx,.csv" onChange={handleFile} style={{ display: "none" }} />
+            <div style={{ background: "linear-gradient(135deg,#3b82f6,#2563eb)", border: "none", borderRadius: "12px", padding: "16px 32px", color: "#fff", fontSize: "15px", fontWeight: "700", cursor: "pointer", boxShadow: "0 8px 32px rgba(59,130,246,0.4)" }}>
+              {loading ? "⏳ Analisi in corso…" : "📂 Carica file Excel / CSV"}
+            </div>
+          </label>
+          {error && <div style={{ marginTop: "16px", padding: "12px", background: "rgba(239,68,68,0.15)", border: "1px solid #ef4444", borderRadius: "8px", color: "#fca5a5", fontSize: "13px" }}>{error}</div>}
+          <div style={{ marginTop: "28px", display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "12px" }}>
+            {[["📈","Profilo","Orario & quartorario"],["🎯","Criticità","Score per slot"],["🚀","Azioni","Piano ottimizzazione"],["💶","Costi PUN","File GME · manuale · web"],["⚖️","Rischio Shape","Esposizione spot vs fascia"],["🔄","What-if","Simulatore risparmio"]].map(([ico, lbl, sub]) => (
+              <div key={lbl} style={{ background: "rgba(255,255,255,0.04)", borderRadius: "10px", padding: "14px 10px", border: "1px solid rgba(255,255,255,0.08)" }}>
+                <div style={{ fontSize: "24px" }}>{ico}</div>
+                <div style={{ fontSize: "13px", fontWeight: "700", color: "#e2e8f0", marginTop: "4px" }}>{lbl}</div>
+                <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>{sub}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ── MAIN DASHBOARD ────────────────────────────────────────────────────────
+  return (
+    <div style={{ minHeight: "100vh", background: T.bg, fontFamily: "'Segoe UI',system-ui,sans-serif", color: T.text }}>
+
+      {/* HEADER */}
+      <div style={{ background: "linear-gradient(135deg,#0f172a,#1e3a5f)", padding: "14px 24px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "10px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+          <div style={{ width: "36px", height: "36px", borderRadius: "9px", background: "linear-gradient(135deg,#3b82f6,#1d4ed8)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "18px" }}>⚡</div>
+          <div>
+            <div style={{ fontSize: "16px", fontWeight: "800", color: "#f8fafc", letterSpacing: "-0.3px" }}>Energy Optimizer</div>
+            <div style={{ fontSize: "11px", color: "#64748b" }}>{fileName} · {analysis.numDays} giorni · {analysis.peakCount} picchi · {analysis.rampCount} avviamenti</div>
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          <label style={{ cursor: "pointer" }}>
+            <input type="file" accept=".xls,.xlsx,.csv" onChange={handleFile} style={{ display: "none" }} />
+            <span style={{ padding: "6px 14px", background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", color: "#94a3b8", fontSize: "12px", cursor: "pointer" }}>📂 Cambia file</span>
+          </label>
+        </div>
+      </div>
+
+      {/* CONFIG BAR */}
+      <div style={{ background: "#fff", borderBottom: `1px solid ${T.border}`, padding: "12px 24px", display: "flex", alignItems: "center", gap: "16px", flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <span style={{ fontSize: "12px", color: T.sub, fontWeight: "600" }}>Struttura:</span>
+          <select value={structType} onChange={e => setStructType(e.target.value)}
+            style={{ padding: "5px 10px", border: `1.5px solid ${T.border}`, borderRadius: "6px", fontSize: "13px", background: "#fff", color: T.text }}>
+            {Object.entries(STRUCTS).map(([k, v]) => <option key={k} value={k}>{v.icon} {v.label}</option>)}
+          </select>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <span style={{ fontSize: "12px", color: T.sub, fontWeight: "600" }}>Potenza contrattuale (kW):</span>
+          <input type="number" value={contractedPower} onChange={e => setContractedPower(e.target.value)}
+            placeholder="es. 150" style={{ width: "90px", padding: "5px 10px", border: `1.5px solid ${T.border}`, borderRadius: "6px", fontSize: "13px", background: "#fff" }} />
+        </div>
+
+        {/* ── PUN bar: manuale + file GME + auto-fetch ── */}
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", background: "#fffbeb", border: "1.5px solid #fde68a", borderRadius: "8px", padding: "6px 12px", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "5px" }}>
+            <span style={{ fontSize: "11px", fontWeight: "700", color: "#b8922a", whiteSpace: "nowrap" }}>
+              PUN {effectivePun?.period || pun?.period || `${["gen","feb","mar","apr","mag","giu","lug","ago","set","ott","nov","dic"][analysis.baseMonth-1]} ${analysis.baseYear}`}
+            </span>
+            {effectivePun?.isManual && <span style={{ fontSize:"9px", padding:"1px 5px", background:"#b8922a", color:"#fff", borderRadius:"3px", fontWeight:"700" }}>MAN</span>}
+            {effectivePun?.isGMEFile && <span style={{ fontSize:"9px", padding:"1px 5px", background:T.ok, color:"#fff", borderRadius:"3px", fontWeight:"700" }}>FILE GME</span>}
+            {pun && !effectivePun?.isManual && !effectivePun?.isGMEFile && <span style={{ fontSize:"9px", color:T.muted }}>web</span>}
+            {punLoading && <span style={{ fontSize:"10px", color:T.muted }}>⏳</span>}
+          </div>
+          {["F1","F2","F3"].map(f => (
+            <div key={f} style={{ display: "flex", alignItems: "center", gap: "3px" }}>
+              <span style={{ fontSize: "10px", fontWeight: "700", color: FASCIA_COLOR[f], minWidth: "16px" }}>{f}</span>
+              <input type="number" step="0.1" min="0" value={punManual[f]}
+                onChange={e => setPunManual(p => ({ ...p, [f]: e.target.value }))}
+                placeholder={effectivePun?.[f]?.toFixed(1) || "—"}
+                style={{ width: "58px", padding: "3px 6px", border: `1.5px solid ${punManual[f] ? FASCIA_COLOR[f] : T.border}`, borderRadius: "5px", fontSize: "12px", fontWeight: "700", color: punManual[f] ? FASCIA_COLOR[f] : T.sub, background: punManual[f] ? FASCIA_BG[f] : "#fff", textAlign: "center", outline: "none" }} />
+            </div>
+          ))}
+          {Object.values(punManual).some(v=>v) && (
+            <button onClick={() => setPunManual({F1:"",F2:"",F3:""})}
+              style={{ padding: "2px 8px", background: "rgba(184,146,42,0.15)", border: "1px solid rgba(184,146,42,0.4)", borderRadius: "4px", color: "#b8922a", fontSize: "11px", cursor: "pointer", fontWeight: "700" }}>↺</button>
+          )}
+          <div style={{ display: "flex", alignItems: "center", gap: "5px", borderLeft: `1px solid ${T.border}`, paddingLeft: "8px" }}>
+            <label style={{ cursor: "pointer" }}>
+              <input type="file" accept=".xls,.xlsx,.csv" onChange={handlePunGMEFile} style={{ display: "none" }} />
+              <span style={{ padding: "2px 10px", background: punGME ? T.ok : "rgba(255,255,255,0.7)", border: `1.5px solid ${punGME ? T.ok : T.border}`, borderRadius: "5px", color: punGME ? "#fff" : T.sub, fontSize: "11px", fontWeight: "700", cursor: "pointer", whiteSpace: "nowrap" }}>
+                {punGMELoading ? "⏳" : punGME ? `✓ ${punGME.nRows} righe` : "📂 File GME"}
+              </span>
+            </label>
+            {punGME && (
+              <button onClick={()=>{ setPunGME(null); setPunGMEErr(null); }}
+                style={{ padding:"1px 6px", background:"transparent", border:"1px solid #fca5a5", borderRadius:"4px", color:T.danger, fontSize:"11px", cursor:"pointer" }}>×</button>
+            )}
+            {punGME?.warnDifferent && (
+              <span style={{ fontSize:"10px", color:T.warn, fontWeight:"600" }} title={`File GME: ${punGME.period} — analisi: ${punGME.targetPeriod}`}>⚠ {punGME.period}</span>
+            )}
+            {punGMEErr && <span style={{ fontSize:"10px", color:T.danger, maxWidth:"110px", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }} title={punGMEErr}>⚠ {punGMEErr}</span>}
+          </div>
+          {!isPastMonth(analysis.baseMonth, analysis.baseYear) && (
+            <button onClick={()=>fetchPun(analysis.baseMonth, analysis.baseYear)}
+              style={{ padding: "2px 8px", background: "rgba(255,255,255,0.6)", border: `1px solid ${T.border}`, borderRadius: "4px", color: T.sub, fontSize: "10px", cursor: "pointer" }}>🔄</button>
+          )}
+          {punErr && !Object.values(punManual).some(v=>v) && !punGME && <span style={{ fontSize:"10px", color:T.danger }} title={punErr}>n.d.</span>}
+        </div>
+
+        {/* KPIs inline */}
+        {[
+          ["Media", `${analysis.avg} kW`, "#3b82f6"],
+          ["Picco max", `${analysis.max} kW`, "#ef4444"],
+          ["Baseload", `${analysis.baseload} kW`, "#22c55e"],
+          ["Picchi", analysis.peakCount, "#f97316"],
+          ["Cluster", analysis.clusters.length, "#8b5cf6"],
+        ].map(([label, val, color]) => (
+          <div key={label} style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+            <div style={{ fontSize: "11px", color: T.muted, textTransform: "uppercase", letterSpacing: "0.4px" }}>{label}</div>
+            <div style={{ fontSize: "14px", fontWeight: "800", color }}>{val}</div>
+          </div>
+        ))}
+
+        {effectivePun && fasciaConsumption.totalCost > 0 && (
+          <div style={{ padding: "4px 12px", background: T.euroPale, border: "1.5px solid #aed6f1", borderRadius: "6px" }}>
+            <span style={{ fontSize: "10px", color: T.muted }}>Costo stimato </span>
+            <span style={{ fontSize: "14px", fontWeight: "800", color: T.euro }}>€{(preciseCostData?.totalCost ?? fasciaConsumption.totalCost).toFixed(0)}</span>
+            <span style={{ fontSize: "9px", color: T.muted, marginLeft: "4px" }}>{preciseCostData ? `· PUN esatto (${preciseCostData.coverage}%)` : "· media fascia"}</span>
+          </div>
+        )}
+        {shapeRisk && (
+          <div style={{ padding: "4px 12px", background: `${shapeRisk.color}15`, border: `1.5px solid ${shapeRisk.color}`, borderRadius: "6px" }} title="Differenza tra costo a PUN esatto e costo a media di fascia">
+            <span style={{ fontSize: "10px", color: T.muted }}>⚖️ Shape </span>
+            <span style={{ fontSize: "14px", fontWeight: "800", color: shapeRisk.color }}>{shapeRisk.delta>0?"+":""}€{shapeRisk.delta.toFixed(0)}</span>
+            <span style={{ fontSize: "9px", color: T.muted, marginLeft: "4px" }}>({shapeRisk.pct>0?"+":""}{shapeRisk.pct}% · {shapeRisk.level})</span>
+          </div>
+        )}
+        {isPastMonth(analysis.baseMonth, analysis.baseYear) && !punGME && !effectivePun?.isManual && (
+          <div style={{ padding: "4px 10px", background: "#fdf8ec", border: "1.5px solid #d97706", borderRadius: "6px", fontSize: "10px", color: "#d97706", fontWeight: "600" }}>
+            ⚠ Mese passato — carica file GME per prezzi reali
+          </div>
+        )}
+        {upc !== null && (
+          <div style={{ padding: "4px 12px", background: upc > 90 ? "#fef2f2" : upc < 60 ? "#f0fdf4" : "#fffbeb", border: `1.5px solid ${upc > 90 ? "#ef4444" : upc < 60 ? "#22c55e" : "#f59e0b"}`, borderRadius: "6px" }}>
+            <span style={{ fontSize: "11px", color: T.muted }}>UPC </span>
+            <span style={{ fontSize: "14px", fontWeight: "800", color: upc > 90 ? "#dc2626" : upc < 60 ? "#16a34a" : "#d97706" }}>{upc}%</span>
+          </div>
+        )}
+      </div>
+
+      {/* TABS */}
+      <div style={{ background: "#fff", borderBottom: `2px solid ${T.border}`, padding: "0 24px", display: "flex", gap: "0" }}>
+        {TABS.map((t, i) => (
+          <button key={i} onClick={() => setTab(i)}
+            style={{ padding: "11px 22px", background: "transparent", border: "none", borderBottom: tab === i ? "2px solid #3b82f6" : "2px solid transparent", color: tab === i ? "#2563eb" : T.sub, cursor: "pointer", fontSize: "13px", fontWeight: tab === i ? "700" : "500", marginBottom: "-2px", transition: "all .1s" }}>
+            {t}
+          </button>
+        ))}
+      </div>
+
+      <div style={{ padding: "20px 24px", maxWidth: "1400px", margin: "0 auto" }}>
+
+        {/* ── TAB 0: PROFILO ── */}
+        {tab === 0 && (
+          <div>
+            {/* Fascia summary con costo */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: "12px", marginBottom: "16px" }}>
+              {["F1","F2","F3"].map(f => {
+                const ek = fasciaConsumption[f];
+                const pct = fasciaConsumption.tot > 0 ? (ek/fasciaConsumption.tot*100).toFixed(0) : 0;
+                const costVal = fasciaConsumption[`cost${f}`];
+                const costPct = fasciaConsumption.totalCost > 0 ? (costVal/fasciaConsumption.totalCost*100).toFixed(0) : null;
+                return (
+                  <div key={f} style={{ background: "#fff", border: `1px solid ${T.border}`, borderLeft: `4px solid ${FASCIA_COLOR[f]}`, borderRadius: "10px", padding: "16px 18px", boxShadow: "0 1px 4px rgba(0,0,0,.06)" }}>
+                    <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start" }}>
+                      <div>
+                        <div style={{ fontSize: "12px", fontWeight: "700", color: FASCIA_COLOR[f], textTransform: "uppercase", letterSpacing: "0.5px" }}>{f} · {FASCIA_LABEL[f]}</div>
+                        <div style={{ fontSize: "26px", fontWeight: "800", color: T.text, marginTop: "4px" }}>{ek.toFixed(0)}</div>
+                        <div style={{ fontSize: "11px", color: T.muted }}>kWh · {pct}% del mese</div>
+                        {effectivePun && costVal > 0 && (
+                          <div style={{ marginTop: "6px", padding: "4px 8px", background: FASCIA_BG[f], border: `1px solid ${FASCIA_COLOR[f]}30`, borderRadius: "5px", display: "inline-block" }}>
+                            <span style={{ fontSize: "13px", fontWeight: "800", color: FASCIA_COLOR[f] }}>€{costVal.toFixed(0)}</span>
+                            {costPct && <span style={{ fontSize: "10px", color: T.muted, marginLeft: "4px" }}>{costPct}% costo</span>}
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ textAlign: "right" }}>
+                        {effectivePun && <div style={{ fontSize: "13px", fontWeight: "700", color: FASCIA_COLOR[f] }}>{effectivePun[f]?.toFixed(1)} €/MWh</div>}
+                      </div>
+                    </div>
+                    <div style={{ marginTop: "10px", height: "4px", background: T.border, borderRadius: "2px" }}>
+                      <div style={{ width: `${pct}%`, height: "100%", background: FASCIA_COLOR[f], borderRadius: "2px", transition: "width .6s" }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ background: "#fff", border: `1px solid ${T.border}`, borderRadius: "12px", padding: "20px", marginBottom: "16px", boxShadow: "0 1px 4px rgba(0,0,0,.06)" }}>
+              {/* Selettore vista */}
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "10px", marginBottom: "14px" }}>
+                <div>
+                  <div style={{ fontSize: "14px", fontWeight: "700", color: T.text }}>Profilo di carico</div>
+                  <div style={{ fontSize: "12px", color: T.muted, marginTop: "2px" }}>
+                    {viewMode === "all" && `Tutti i ${analysis.numDays} giorni — barre colorate = media fascia, grigie = max mensile`}
+                    {viewMode === "day" && (selectedDay ? `Giorno ${parseInt(selectedDay.split("_")[1])} — ${analysis.dailyProfiles.find(d=>"day_"+d.dayOfMonth===selectedDay)?.weekday||""} — curva con picchi marcati` : "Seleziona un giorno dalla lista sottostante")}
+                    {viewMode === "weekday" && `${selectedWeekday} — confronto tra tutti i giorni dello stesso tipo della settimana`}
+                    {viewMode === "week" && "Andamento settimanale — potenza media per settimana del mese"}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                  {[["all","📋 Tutti"],["day","📅 Giorno"],["weekday","📆 Per giorno sett."],["week","🗓️ Settimana"]].map(([mode,lbl]) => (
+                    <button key={mode} onClick={() => setViewMode(mode)}
+                      style={{ padding: "6px 13px", borderRadius: "7px", fontSize: "12px", fontWeight: viewMode===mode?"700":"500",
+                        background: viewMode===mode?"#0f172a":"#f8fafc", color: viewMode===mode?"#fde68a":T.sub,
+                        border: `1.5px solid ${viewMode===mode?"#0f172a":T.border}`, cursor: "pointer", whiteSpace: "nowrap" }}>
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Strip selezione giorno */}
+              {viewMode === "day" && (
+                <div style={{ display: "flex", gap: "5px", flexWrap: "wrap", marginBottom: "12px", padding: "10px", background: "#f8fafc", borderRadius: "8px" }}>
+                  {analysis.dailyProfiles.map(d => {
+                    const dk = "day_"+d.dayOfMonth;
+                    const hasPeak = analysis.peaks.some(p=>p.dayKey===dk);
+                    return (
+                      <button key={dk} onClick={() => setSelectedDay(dk)}
+                        style={{ padding: "4px 9px", borderRadius: "5px", fontSize: "11px", fontWeight: "600", cursor: "pointer",
+                          background: selectedDay===dk?"#0f172a":"#fff",
+                          color: selectedDay===dk?"#fde68a":hasPeak?"#dc2626":T.sub,
+                          border: `1.5px solid ${selectedDay===dk?"#0f172a":hasPeak?"#dc262660":T.border}` }}>
+                        {d.dayOfMonth}{hasPeak ? <span style={{ fontSize:"9px" }}>⚡</span> : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Selettore giorno settimana */}
+              {viewMode === "weekday" && (
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "12px" }}>
+                  {WD_NAMES.map(wd => {
+                    const cnt = weekdayData[wd]?.days?.length||0;
+                    return (
+                      <button key={wd} onClick={() => setSelectedWeekday(wd)}
+                        style={{ padding: "5px 12px", borderRadius: "6px", fontSize: "12px", fontWeight: selectedWeekday===wd?"700":"500",
+                          background: selectedWeekday===wd?"#0f172a":"#f8fafc", color: selectedWeekday===wd?"#fde68a":T.sub,
+                          border: `1.5px solid ${selectedWeekday===wd?"#0f172a":T.border}`, cursor: "pointer" }}>
+                        {wd} <span style={{ fontSize:"10px", opacity:0.7 }}>({cnt})</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Banner giorno selezionato */}
+              {viewMode === "day" && selectedDay && (
+                <div style={{ padding: "8px 14px", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: "8px", marginBottom: "12px" }}>
+                  <span style={{ fontSize: "13px", fontWeight: "600", color: T.text }}>
+                    📅 Giorno {parseInt(selectedDay.split("_")[1])} — {analysis.dailyProfiles.find(d=>"day_"+d.dayOfMonth===selectedDay)?.weekday}
+                    {analysis.peaks.filter(p=>p.dayKey===selectedDay).length>0 && <span style={{ color:"#dc2626", marginLeft:"8px" }}>⚡ {analysis.peaks.filter(p=>p.dayKey===selectedDay).length} picchi</span>}
+                  </span>
+                </div>
+              )}
+
+              {/* ── CHART: Tutti ── */}
+              {viewMode === "all" && (
+                <ResponsiveContainer width="100%" height={320}>
+                  <BarChart data={analysis.avgProfile} barSize={5}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                    <XAxis dataKey="slot" tick={{ fontSize: 10, fill: "#94a3b8" }} interval={7} />
+                    <YAxis tick={{ fontSize: 10, fill: "#94a3b8" }} label={{ value: "kW", angle: -90, position: "insideLeft", style: { fontSize: 11, fill: "#94a3b8" } }} />
+                    <Tooltip contentStyle={{ fontSize: 12, borderRadius: 8 }} formatter={(v, n) => [`${v} kW`, n === "avg" ? "Media" : "Massimo"]} />
+                    <ReferenceLine y={parseFloat(analysis.baseload)} stroke="#22c55e" strokeDasharray="5 5" strokeWidth={1.5} />
+                    <ReferenceLine y={parseFloat(analysis.p95)} stroke="#ef4444" strokeDasharray="3 3" strokeWidth={1} label={{ value: "P95", fill: "#ef4444", fontSize: 10 }} />
+                    <Bar dataKey="avg" name="Media" radius={[2, 2, 0, 0]}>
+                      {analysis.avgProfile.map((entry, i) => (<Cell key={i} fill={FASCIA_COLOR[entry.fascia] + "99"} />))}
+                    </Bar>
+                    <Bar dataKey="max" name="Max mensile slot" radius={[2, 2, 0, 0]} fill="#94a3b8" fillOpacity={0.25} />
+                  </BarChart>
+                </ResponsiveContainer>
+              )}
+
+              {/* ── CHART: Giorno specifico ── */}
+              {viewMode === "day" && selectedDay && (() => {
+                const dn = parseInt(selectedDay.split("_")[1]);
+                const dp = analysis.dailyProfiles.find(d=>d.dayOfMonth===dn);
+                if (!dp) return null;
+                const chartD = dp.data.map(item => ({
+                  slot: item.quarterKey, v: item.consumption,
+                  fascia: getFascia(parseInt(item.quarterKey), dp.dateISO),
+                  isPeak: peakSet.has(`${selectedDay}__${item.quarterKey}`),
+                  isRamp: !!rampMap[`${selectedDay}__${item.quarterKey}`],
+                  rampType: rampMap[`${selectedDay}__${item.quarterKey}`],
+                  mean: analysis.slotStats[item.quarterKey]?.mean||0,
+                }));
+                return (
+                  <ResponsiveContainer width="100%" height={320}>
+                    <LineChart data={chartD}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                      <XAxis dataKey="slot" tick={{ fontSize: 10, fill: "#94a3b8" }} interval={7} />
+                      <YAxis tick={{ fontSize: 10, fill: "#94a3b8" }} label={{ value: "kW", angle: -90, position: "insideLeft", style: { fontSize: 11, fill: "#94a3b8" } }} />
+                      <Tooltip
+                        content={({active,payload,label}) => {
+                          if(!active||!payload?.length) return null;
+                          const d = payload[0]?.payload;
+                          return (
+                            <div style={{ background:"#fff", border:`2px solid ${FASCIA_COLOR[d?.fascia||"F1"]}`, borderRadius:"8px", padding:"10px 14px", fontSize:"12px", minWidth:"180px" }}>
+                              <div style={{ fontWeight:"700", color:T.text, marginBottom:"5px", borderBottom:`1px solid ${T.border}`, paddingBottom:"4px" }}>{label} · <span style={{ color:FASCIA_COLOR[d?.fascia] }}>{d?.fascia} {FASCIA_LABEL[d?.fascia]}</span></div>
+                              <div style={{ color:T.text }}><strong>{d?.v?.toFixed(3)} kW</strong></div>
+                              {d?.mean>0 && <div style={{ color:T.muted, marginTop:"2px" }}>Media slot: {d?.mean?.toFixed(3)} kW</div>}
+                              {d?.isPeak && <div style={{ color:"#dc2626", fontWeight:"700", marginTop:"4px" }}>⚡ Picco anomalo</div>}
+                              {d?.isRamp && <div style={{ color:"#8b5cf6", fontWeight:"600", marginTop:"2px" }}>▲ {d.rampType?.replace("_"," ")}</div>}
+                            </div>
+                          );
+                        }}/>
+                      <ReferenceLine y={parseFloat(analysis.baseload)} stroke="#22c55e" strokeDasharray="5 5" strokeWidth={1.5} />
+                      <ReferenceLine y={parseFloat(analysis.p95)} stroke="#ef4444" strokeDasharray="3 3" strokeWidth={1} />
+                      <Line type="monotone" dataKey="v" stroke="#1e3a5f" strokeWidth={2} dot={(props) => {
+                        const{cx,cy,payload}=props;
+                        if(payload.isPeak) return <circle key={`pk-${payload.slot}`} cx={cx} cy={cy} r={4} fill="#dc2626" stroke="#fff" strokeWidth={1}/>;
+                        if(payload.isRamp) return <polygon key={`rm-${payload.slot}`} points={`${cx},${cy-5} ${cx-4},${cy+3} ${cx+4},${cy+3}`} fill="#8b5cf6" stroke="#fff" strokeWidth={0.8}/>;
+                        return null;
+                      }} activeDot={{ r:4, fill:"#3b82f6" }}/>
+                      <Line type="monotone" dataKey="mean" stroke="#94a3b8" strokeWidth={1} strokeDasharray="4 4" dot={false} name="Media slot"/>
+                    </LineChart>
+                  </ResponsiveContainer>
+                );
+              })()}
+              {viewMode === "day" && !selectedDay && (
+                <div style={{ height: "200px", display: "flex", alignItems: "center", justifyContent: "center", color: T.muted, fontSize: "13px", background: "#f8fafc", borderRadius: "8px" }}>
+                  ← Seleziona un giorno dai pulsanti sopra
+                </div>
+              )}
+
+              {/* ── CHART: Per giorno settimana ── */}
+              {viewMode === "weekday" && (() => {
+                const wd = weekdayData[selectedWeekday];
+                if (!wd || !wd.chartData?.length) return <div style={{ height:"200px", display:"flex", alignItems:"center", justifyContent:"center", color:T.muted, fontSize:"13px" }}>Nessun dato per {selectedWeekday}</div>;
+                return (
+                  <ResponsiveContainer width="100%" height={340}>
+                    <LineChart data={wd.chartData}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                      <XAxis dataKey="slot" tick={{ fontSize: 10, fill: "#94a3b8" }} interval={7} />
+                      <YAxis tick={{ fontSize: 10, fill: "#94a3b8" }} label={{ value: "kW", angle: -90, position: "insideLeft", style: { fontSize: 11, fill: "#94a3b8" } }} />
+                      <Tooltip
+                        content={({active,payload,label}) => {
+                          if(!active||!payload?.length) return null;
+                          const row = wd.chartData.find(d=>d.slot===label);
+                          const valid = payload.filter(p=>p.value!=null&&p.dataKey.startsWith("day_"));
+                          if(!valid.length) return null;
+                          return (
+                            <div style={{ background:"#fff", border:`1px solid ${T.border}`, borderRadius:"8px", padding:"10px 14px", fontSize:"11px", maxWidth:"200px" }}>
+                              <div style={{ fontWeight:"700", color:T.text, marginBottom:"5px", borderBottom:`1px solid ${T.border}`, paddingBottom:"3px" }}>{label} — {selectedWeekday}</div>
+                              {valid.map((p,i) => {
+                                const dk=p.dataKey;
+                                const isPk=row?.__peaks?.[dk];
+                                const rt=row?.__ramps?.[dk];
+                                return (
+                                  <div key={i} style={{ display:"flex", alignItems:"center", gap:"5px", margin:"2px 0" }}>
+                                    <span style={{ width:"10px", height:"8px", background:p.stroke, borderRadius:"2px", display:"inline-block" }}/>
+                                    <span style={{ color:T.sub }}>G.{parseInt(dk.split("_")[1])}: <strong>{Math.round(p.value*1000)/1000}</strong> kW</span>
+                                    {isPk && <span style={{ color:"#dc2626", fontWeight:"700" }}>⚡</span>}
+                                    {rt && <span style={{ color:"#8b5cf6", fontSize:"10px" }}>▲</span>}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          );
+                        }}/>
+                      <ReferenceLine y={parseFloat(analysis.baseload)} stroke="#22c55e" strokeDasharray="5 5" strokeWidth={1.5} />
+                      <ReferenceLine y={parseFloat(analysis.p95)} stroke="#ef4444" strokeDasharray="3 3" strokeWidth={1} />
+                      <Legend iconSize={10} wrapperStyle={{ fontSize:"11px" }}/>
+                      {wd.days.map(({dk,dayNum}) => (
+                        <Line key={dk} type="monotone" dataKey={dk} stroke={DAY_COLORS[dk]} strokeWidth={1.8}
+                          name={`G.${dayNum}`} dot={(props) => {
+                            const{cx,cy,payload}=props;
+                            if(payload.__peaks?.[dk]) return <circle key={`pk-${dk}-${payload.slot}`} cx={cx} cy={cy} r={3.5} fill="#dc2626" stroke="#fff" strokeWidth={0.8}/>;
+                            if(payload.__ramps?.[dk]) return <polygon key={`rm-${dk}-${payload.slot}`} points={`${cx},${cy-5} ${cx-4},${cy+3} ${cx+4},${cy+3}`} fill="#8b5cf6" stroke="#fff" strokeWidth={0.7}/>;
+                            return null;
+                          }} activeDot={{ r:3 }} connectNulls={false}/>
+                      ))}
+                    </LineChart>
+                  </ResponsiveContainer>
+                );
+              })()}
+
+              {/* ── CHART: Settimana ── */}
+              {viewMode === "week" && (
+                <ResponsiveContainer width="100%" height={280}>
+                  <BarChart data={weeklyAvg}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                    <XAxis dataKey="week" tick={{ fontSize: 12, fill: T.sub }} />
+                    <YAxis tick={{ fontSize: 10, fill: "#94a3b8" }} label={{ value: "kW", angle: -90, position: "insideLeft", style: { fontSize: 11, fill: "#94a3b8" } }} />
+                    <Tooltip contentStyle={{ fontSize: 12, borderRadius: 8 }} formatter={v=>[`${v} kW`,"Potenza media"]} />
+                    <Bar dataKey="avg" name="Media" fill="#1e3a5f" radius={[5,5,0,0]}>
+                      {weeklyAvg.map((e,i) => <Cell key={i} fill={["#1e3a5f","#3b82f6","#06b6d4","#8b5cf6"][i%4]} />)}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              )}
+
+              <div style={{ display: "flex", gap: "20px", marginTop: "12px", flexWrap: "wrap", alignItems: "center" }}>
+                {viewMode === "all" && ["F1", "F2", "F3"].map(f => (
+                  <div key={f} style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: T.sub }}>
+                    <div style={{ width: "12px", height: "12px", borderRadius: "3px", background: FASCIA_COLOR[f] }} />
+                    <strong style={{ color: FASCIA_COLOR[f] }}>{f} {FASCIA_LABEL[f]}</strong>
+                    {effectivePun && <span style={{ color: T.muted }}>· {effectivePun[f]?.toFixed(0)} €/MWh</span>}
+                  </div>
+                ))}
+                {(viewMode === "all" || viewMode === "day") && <>
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: T.sub }}>
+                    <div style={{ width: "12px", height: "12px", borderRadius: "3px", background: "#94a3b8", opacity: 0.4 }} />
+                    <span>Max mensile per slot</span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "#22c55e" }}>
+                    <div style={{ width: "20px", borderTop: "2px dashed #22c55e" }} />
+                    <span>Baseload {analysis.baseload} kW</span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "#ef4444" }}>
+                    <div style={{ width: "20px", borderTop: "2px dashed #ef4444" }} />
+                    <span>P95 {analysis.p95} kW</span>
+                  </div>
+                </>}
+                {(viewMode === "day" || viewMode === "weekday") && <>
+                  <span style={{ display:"flex", alignItems:"center", gap:"5px" }}>
+                    <svg width="12" height="12" viewBox="0 0 12 12"><circle cx="6" cy="6" r="5" fill="#dc2626"/></svg>
+                    <span style={{ color:"#dc2626" }}>Picco anomalo</span>
+                  </span>
+                  <span style={{ display:"flex", alignItems:"center", gap:"5px" }}>
+                    <svg width="12" height="12" viewBox="0 0 12 12"><polygon points="6,0 0,12 12,12" fill="#8b5cf6"/></svg>
+                    <span style={{ color:"#8b5cf6" }}>Avviamento / contemporaneità</span>
+                  </span>
+                </>}
+              </div>
+            </div>
+
+            {/* Top peaks table */}
+            <div style={{ background: "#fff", border: `1px solid ${T.border}`, borderRadius: "12px", overflow: "hidden", boxShadow: "0 1px 4px rgba(0,0,0,.06)", marginBottom: "16px" }}>
+              <div style={{ padding: "16px 20px", borderBottom: `1px solid ${T.border}`, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div>
+                  <div style={{ fontSize: "14px", fontWeight: "700", color: T.text }}>Top 20 picchi quartorari anomali</div>
+                  <div style={{ fontSize: "12px", color: T.muted }}>Ordinati per scostamento dalla media slot — evidenziati i ricorrenti</div>
+                </div>
+                <div style={{ display: "flex", gap: "12px", fontSize: "12px" }}>
+                  <span style={{ color: "#ef4444" }}>● Ricorrente</span>
+                  <span style={{ color: "#f97316" }}>● Isolato</span>
+                </div>
+              </div>
+              <div style={{ overflowX: "auto", maxHeight: "380px", overflowY: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px" }}>
+                  <thead>
+                    <tr style={{ background: "#f8fafc", position: "sticky", top: 0 }}>
+                      {["Giorno", "Giorno sett.", "Slot", "Fascia", "Potenza", "Media slot", "Scost. %", effectivePun ? "€ Slot" : null, "Tipo", "P95"].filter(Boolean).map(h => (
+                        <th key={h} style={{ padding: "8px 12px", textAlign: "left", fontWeight: "600", color: T.muted, textTransform: "uppercase", fontSize: "10px", letterSpacing: "0.4px", borderBottom: `1px solid ${T.border}` }}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {analysis.peaks.slice(0, 20).map((p, i) => {
+                      const fq = getFascia(parseInt(p.quarterKey), p.dateISO);
+                      const slotCost = effectivePun ? p.consumption * effectivePun[fq] / 1000 : null;
+                      return (
+                        <tr key={i} style={{ background: i % 2 === 0 ? "#fff" : "#f8fafc", borderBottom: `1px solid ${T.border}` }}>
+                          <td style={{ padding: "7px 12px", fontWeight: "600" }}>{p.day}</td>
+                          <td style={{ padding: "7px 12px", color: T.sub }}>{p.weekday}</td>
+                          <td style={{ padding: "7px 12px", fontFamily: "monospace", fontWeight: "700" }}>{p.quarterKey}</td>
+                          <td style={{ padding: "7px 12px" }}>
+                            <span style={{ padding: "2px 8px", borderRadius: "4px", fontSize: "11px", fontWeight: "700", color: FASCIA_COLOR[fq], background: FASCIA_BG[fq] }}>{fq}</span>
+                          </td>
+                          <td style={{ padding: "7px 12px", fontWeight: "700", color: "#dc2626" }}>{p.consumption.toFixed(2)} kW</td>
+                          <td style={{ padding: "7px 12px", color: T.muted }}>{p.meanSlot.toFixed(2)} kW</td>
+                          <td style={{ padding: "7px 12px" }}>
+                            <span style={{ fontWeight: "700", color: p.pctAboveMean > 100 ? "#dc2626" : p.pctAboveMean > 50 ? "#ea580c" : "#ca8a04" }}>+{p.pctAboveMean}%</span>
+                          </td>
+                          {effectivePun && <td style={{ padding: "7px 12px", fontWeight: "700", color: T.euro, fontFamily: "monospace", fontSize: "11px" }}>€{slotCost?.toFixed(4)}</td>}
+                          <td style={{ padding: "7px 12px" }}>
+                            {p.isRecurring && <span style={{ padding: "1px 6px", background: "#fef2f2", color: "#ef4444", borderRadius: "4px", fontWeight: "700", fontSize: "10px", marginRight: "4px" }}>RICORRENTE</span>}
+                            {p.isIsolated && <span style={{ padding: "1px 6px", background: "#fff7ed", color: "#f97316", borderRadius: "4px", fontWeight: "700", fontSize: "10px" }}>ISOLATO</span>}
+                          </td>
+                          <td style={{ padding: "7px 12px" }}>{p.isTop5pct ? <span style={{ color: "#ef4444", fontWeight: "700" }}>✓</span> : <span style={{ color: T.border }}>—</span>}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* ── ANALISI COSTI (Propit-style) ── */}
+            {effectivePun && fasciaConsumption.totalCost > 0 ? (
+              <div>
+                <div style={{ background: `linear-gradient(135deg,${T.euro},#1f618d)`, borderRadius: "12px", padding: "16px 24px", marginBottom: "14px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "10px" }}>
+                  <div>
+                    <div style={{ fontSize: "11px", color: "#aed6f1", fontWeight: "700", textTransform: "uppercase", letterSpacing: "1px" }}>💶 Analisi Costi Energia</div>
+                    <div style={{ fontSize: "16px", fontWeight: "700", color: "#fff", marginTop: "2px" }}>
+                      {STRUCTS[structType].icon} {STRUCTS[structType].label} — {effectivePun.period}
+                      {effectivePun.isManual ? " · PUN Manuale" : effectivePun.isGMEFile ? " · File GME ufficiale" : " · PUN GME web"}
+                    </div>
+                    <div style={{ fontSize: "12px", color: "#aed6f1", marginTop: "2px" }}>
+                      F1 {effectivePun.F1?.toFixed(1)} · F2 {effectivePun.F2?.toFixed(1)} · F3 {effectivePun.F3?.toFixed(1)} €/MWh · Solo componente energia
+                      {effectivePun.isGMEFile && punGME?.nRows ? ` · ${punGME.nRows} ore elaborate (F1:${punGME.nF1}h F2:${punGME.nF2}h F3:${punGME.nF3}h)` : ""}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: "16px" }}>
+                    {[
+                      ["Costo totale periodo", `€${(preciseCostData?.totalCost ?? fasciaConsumption.totalCost).toFixed(0)}`, "#fff"],
+                      ["Media giornaliera", `€${((preciseCostData?.totalCost ?? fasciaConsumption.totalCost)/analysis.numDays).toFixed(1)}`, "#aed6f1"],
+                    ].map(([lbl,val,col]) => (
+                      <div key={lbl} style={{ textAlign: "center" }}>
+                        <div style={{ fontSize: "24px", fontWeight: "800", color: col }}>{val}</div>
+                        <div style={{ fontSize: "10px", color: "#aed6f1", textTransform: "uppercase", letterSpacing: "0.5px" }}>{lbl}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Rischio shape */}
+                {shapeRisk ? (
+                  <div style={{ background: "#fff", border: `1.5px solid ${shapeRisk.color}`, borderLeft: `5px solid ${shapeRisk.color}`, borderRadius: "12px", padding: "18px 24px", marginBottom: "14px", boxShadow: "0 1px 4px rgba(0,0,0,.05)" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "16px" }}>
+                      <div style={{ flex: 1, minWidth: "260px" }}>
+                        <div style={{ fontSize: "13px", fontWeight: "700", color: shapeRisk.color, marginBottom: "6px" }}>⚖️ Rischio Shape — {shapeRisk.level}</div>
+                        <div style={{ fontSize: "12px", color: T.sub, lineHeight: "1.7" }}>
+                          Il costo a <strong>PUN esatto del quarto d'ora</strong> (€{preciseCostData.totalCost.toFixed(0)}) {shapeRisk.direction === "sottostima" ? "supera" : "è inferiore a"} quello calcolato a <strong>media di fascia</strong> (€{fasciaConsumption.totalCost.toFixed(0)})
+                          {shapeRisk.direction === "sottostima"
+                            ? " — il profilo di consumo è correlato positivamente con i picchi di prezzo reali."
+                            : " — il profilo di consumo è favorevole rispetto alla volatilità di prezzo reale."}
+                        </div>
+                        <div style={{ fontSize: "12px", color: T.sub, marginTop: "8px", fontWeight: "600" }}>
+                          {shapeRisk.level === "ALTO" && "→ Completare lo sfasamento dei carichi PRIMA di proporre un contratto PUN-indexed."}
+                          {shapeRisk.level === "MEDIO" && "→ Valutare lo sfasamento dei carichi di punta prima di un'esposizione diretta al PUN."}
+                          {shapeRisk.level === "BASSO" && "→ Rischio contenuto: un contratto PUN-indexed è una scelta lineare per questo profilo."}
+                        </div>
+                        <div style={{ fontSize: "10px", color: T.muted, marginTop: "8px" }}>
+                          Copertura dati PUN esatto: {preciseCostData.coverage}% degli slot ({preciseCostData.matched} su {preciseCostData.matched+preciseCostData.fallback}) · classificazione feriale/sabato/domenica e festivi nazionali
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: "14px", flexWrap: "wrap" }}>
+                        {[
+                          ["Δ mensile", `${shapeRisk.delta>0?"+":""}€${shapeRisk.delta.toFixed(0)}`, shapeRisk.color],
+                          ["Δ %", `${shapeRisk.pct>0?"+":""}${shapeRisk.pct}%`, shapeRisk.color],
+                          ["Δ annualizzato", `${shapeRisk.delta>0?"+":""}€${shapeRisk.annualized}`, shapeRisk.color],
+                        ].map(([lbl,val,col]) => (
+                          <div key={lbl} style={{ textAlign: "center", background: `${col}10`, border: `1px solid ${col}40`, borderRadius: "8px", padding: "10px 16px", minWidth: "100px" }}>
+                            <div style={{ fontSize: "18px", fontWeight: "800", color: col }}>{val}</div>
+                            <div style={{ fontSize: "9px", color: T.muted, textTransform: "uppercase", letterSpacing: "0.4px" }}>{lbl}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ background: "#fffbeb", border: "1.5px dashed #d97706", borderRadius: "10px", padding: "14px 20px", marginBottom: "14px", fontSize: "12px", color: "#b45309" }}>
+                    ⚖️ <strong>Rischio Shape non disponibile</strong> — carica il file GME quartorario (📂 in alto) per confrontare il costo a PUN esatto con quello a media di fascia.
+                  </div>
+                )}
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "14px", marginBottom: "14px" }}>
+                  <div style={{ background: "#fff", border: `1px solid ${T.border}`, borderRadius: "12px", padding: "16px", boxShadow: "0 1px 4px rgba(0,0,0,.05)" }}>
+                    <div style={{ fontSize: "13px", fontWeight: "700", color: T.text, marginBottom: "3px" }}>Costo medio per slot quartorario</div>
+                    <div style={{ fontSize: "11px", color: T.muted, marginBottom: "12px" }}>€/quarto d'ora · media del periodo</div>
+                    <ResponsiveContainer width="100%" height={220}>
+                      <BarChart data={costProfile} barSize={5}>
+                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                        <XAxis dataKey="slot" tick={{ fontSize: 9, fill: T.muted }} interval={7} />
+                        <YAxis tick={{ fontSize: 9, fill: T.muted }} tickFormatter={v=>`€${(v*1000).toFixed(1)}m`} />
+                        <Tooltip contentStyle={{ fontSize: 11, borderRadius: 8 }} formatter={(v,n)=>[`€${v.toFixed(5)}`, n==="costAvg"?"Costo medio":""]} />
+                        <Bar dataKey="costAvg" name="costAvg" radius={[2,2,0,0]}>
+                          {costProfile.map((e,i)=><Cell key={i} fill={FASCIA_COLOR[e.fascia]+"cc"} />)}
+                        </Bar>
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+
+                  <div style={{ background: "#fff", border: `1px solid ${T.border}`, borderRadius: "12px", padding: "16px", boxShadow: "0 1px 4px rgba(0,0,0,.05)" }}>
+                    <div style={{ fontSize: "13px", fontWeight: "700", color: T.text, marginBottom: "3px" }}>Costo giornaliero stimato</div>
+                    <div style={{ fontSize: "11px", color: T.muted, marginBottom: "12px" }}>€/giorno · comparazione tra giorni</div>
+                    <ResponsiveContainer width="100%" height={220}>
+                      <BarChart data={dailyCostData} barSize={Math.max(4, Math.floor(400/dailyCostData.length)-2)}>
+                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                        <XAxis dataKey="label" tick={{ fontSize: 9, fill: T.muted }} interval={Math.floor(dailyCostData.length/8)} />
+                        <YAxis tick={{ fontSize: 9, fill: T.muted }} tickFormatter={v=>`€${v.toFixed(0)}`} />
+                        <Tooltip contentStyle={{ fontSize: 11, borderRadius: 8 }}
+                          content={({active,payload,label})=>{
+                            if(!active||!payload?.length) return null;
+                            const d = payload[0]?.payload;
+                            return (
+                              <div style={{ background:"#fff", border:"1px solid #aed6f1", borderRadius:"8px", padding:"10px 14px", fontSize:"11px", minWidth:"160px" }}>
+                                <div style={{ fontWeight:"700", color:T.euro, marginBottom:"5px" }}>{d?.weekday} G.{d?.dayOfMonth}</div>
+                                <div style={{ color:T.text, fontWeight:"700" }}>Totale: €{d?.totalCost?.toFixed(3)}</div>
+                                <div style={{ color:FASCIA_COLOR.F1 }}>F1: €{d?.costF1?.toFixed(3)}</div>
+                                <div style={{ color:FASCIA_COLOR.F2 }}>F2: €{d?.costF2?.toFixed(3)}</div>
+                                <div style={{ color:FASCIA_COLOR.F3 }}>F3: €{d?.costF3?.toFixed(3)}</div>
+                                <div style={{ color:T.muted, marginTop:"4px" }}>⌀ {d?.avgCostPerMWh?.toFixed(1)} €/MWh</div>
+                              </div>
+                            );
+                          }}/>
+                        <Bar dataKey="costF1" stackId="s" fill={FASCIA_COLOR.F1+"cc"} />
+                        <Bar dataKey="costF2" stackId="s" fill={FASCIA_COLOR.F2+"cc"} />
+                        <Bar dataKey="costF3" stackId="s" fill={FASCIA_COLOR.F3+"cc"} radius={[2,2,0,0]} />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+
+                {hiddenWasteSlots.length > 0 && (
+                  <div style={{ background: "#fff", border: `1px solid ${T.border}`, borderRadius: "12px", overflow: "hidden", marginBottom: "14px", boxShadow: "0 1px 4px rgba(0,0,0,.05)" }}>
+                    <div style={{ padding: "14px 20px", borderBottom: `1px solid ${T.border}`, background: "#fdf2f2" }}>
+                      <div style={{ fontSize: "14px", fontWeight: "700", color: T.danger }}>🔍 Sprechi nascosti — Top slot F1 per costo orario</div>
+                      <div style={{ fontSize: "12px", color: T.muted, marginTop: "2px" }}>Ogni kWh spostato in F3 genera il risparmio indicato.</div>
+                    </div>
+                    <div style={{ overflowX: "auto" }}>
+                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px" }}>
+                        <thead>
+                          <tr style={{ background: "#f8fafc" }}>
+                            {["Slot","Fascia","kWh medio","PUN F1","€/slot (media)","% costo giorn.","Risparmio mensile se→F3"].map(h => (
+                              <th key={h} style={{ padding: "8px 14px", textAlign: "left", fontWeight: "600", color: T.muted, fontSize: "10px", textTransform: "uppercase", borderBottom: `1px solid ${T.border}` }}>{h}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {hiddenWasteSlots.map((s,i) => (
+                            <tr key={i} style={{ background: i%2===0?"#fff":"#f8fafc", borderBottom: `1px solid ${T.border}` }}>
+                              <td style={{ padding: "8px 14px", fontFamily: "monospace", fontWeight: "700", color: T.text, fontSize: "13px" }}>{s.slot}</td>
+                              <td style={{ padding: "8px 14px" }}><span style={{ padding:"2px 8px", borderRadius:"4px", fontSize:"11px", fontWeight:"700", color:FASCIA_COLOR[s.fascia], background:FASCIA_BG[s.fascia] }}>{s.fascia}</span></td>
+                              <td style={{ padding: "8px 14px", fontWeight: "600", color: T.text }}>{s.avg.toFixed(3)} kWh</td>
+                              <td style={{ padding: "8px 14px", fontWeight: "700", color: FASCIA_COLOR.F1 }}>{effectivePun.F1?.toFixed(1)} €/MWh</td>
+                              <td style={{ padding: "8px 14px", fontWeight: "700", color: T.euro }}>€{s.costAvg.toFixed(5)}</td>
+                              <td style={{ padding: "8px 14px" }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                                  <div style={{ width: `${Math.min(100,s.pctDailyCost*3)}px`, height: "6px", background: `${FASCIA_COLOR.F1}80`, borderRadius: "3px" }} />
+                                  <span style={{ fontWeight: "700", color: s.pctDailyCost>5?T.danger:T.warn }}>{s.pctDailyCost}%</span>
+                                </div>
+                              </td>
+                              <td style={{ padding: "8px 14px" }}>
+                                {s.monthlySaving > 0 ? <span style={{ fontWeight: "800", color: T.ok, fontSize: "13px" }}>€{s.monthlySaving.toFixed(3)}</span> : <span style={{ color: T.muted }}>—</span>}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div style={{ padding: "10px 20px", background: "#fdf2f2", borderTop: "1px solid #fca5a5", fontSize: "12px", color: T.muted }}>
+                      💡 Differenziale F1–F3: <strong style={{ color: T.ok }}>{(effectivePun.F1-effectivePun.F3).toFixed(1)} €/MWh</strong> · spostare i carichi rinviabili in F3 massimizza il risparmio.
+                    </div>
+                  </div>
+                )}
+
+                {/* What-if */}
+                <div style={{ background: "#fff", border: "1px solid #aed6f1", borderLeft: `4px solid ${T.euro}`, borderRadius: "12px", padding: "18px 24px", boxShadow: "0 1px 4px rgba(0,0,0,.05)" }}>
+                  <div style={{ fontSize: "14px", fontWeight: "700", color: T.euro, marginBottom: "4px" }}>🔄 Simulatore "e se spostassi..."</div>
+                  <div style={{ fontSize: "12px", color: T.muted, marginBottom: "14px" }}>Calcola il risparmio mensile/annuo spostando un volume di consumo da una fascia all'altra</div>
+                  <div style={{ display: "flex", gap: "12px", alignItems: "center", flexWrap: "wrap" }}>
+                    <div>
+                      <div style={{ fontSize: "11px", color: T.muted, marginBottom: "4px", fontWeight: "600" }}>kWh mensili da spostare</div>
+                      <input type="number" min="1" value={whatIfKWh} onChange={e=>setWhatIfKWh(e.target.value)}
+                        style={{ padding: "8px 12px", border: `2px solid ${T.euro}`, borderRadius: "8px", fontSize: "15px", fontWeight: "700", width: "110px", color: T.euro, textAlign: "center" }} />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: "11px", color: T.muted, marginBottom: "4px", fontWeight: "600" }}>Fascia origine</div>
+                      <select value={whatIfFrom} onChange={e=>setWhatIfFrom(e.target.value)}
+                        style={{ padding: "8px 12px", border: `1.5px solid ${FASCIA_COLOR[whatIfFrom]}`, borderRadius: "8px", fontSize: "13px", fontWeight: "700", color: FASCIA_COLOR[whatIfFrom], background: FASCIA_BG[whatIfFrom] }}>
+                        <option value="F1">F1 Diurna ({effectivePun.F1?.toFixed(0)} €/MWh)</option>
+                        <option value="F2">F2 Intermedia ({effectivePun.F2?.toFixed(0)} €/MWh)</option>
+                        <option value="F3">F3 Notturna ({effectivePun.F3?.toFixed(0)} €/MWh)</option>
+                      </select>
+                    </div>
+                    <div style={{ fontSize: "18px", color: T.muted, paddingTop: "18px" }}>→</div>
+                    <div>
+                      <div style={{ fontSize: "11px", color: T.muted, marginBottom: "4px", fontWeight: "600" }}>Fascia destinazione</div>
+                      <select value={whatIfTo} onChange={e=>setWhatIfTo(e.target.value)}
+                        style={{ padding: "8px 12px", border: `1.5px solid ${FASCIA_COLOR[whatIfTo]}`, borderRadius: "8px", fontSize: "13px", fontWeight: "700", color: FASCIA_COLOR[whatIfTo], background: FASCIA_BG[whatIfTo] }}>
+                        <option value="F1">F1 Diurna ({effectivePun.F1?.toFixed(0)} €/MWh)</option>
+                        <option value="F2">F2 Intermedia ({effectivePun.F2?.toFixed(0)} €/MWh)</option>
+                        <option value="F3">F3 Notturna ({effectivePun.F3?.toFixed(0)} €/MWh)</option>
+                      </select>
+                    </div>
+                    {whatIfSaving && (
+                      <div style={{ flex: 1, display: "flex", gap: "12px", flexWrap: "wrap", paddingTop: "18px" }}>
+                        {whatIfSaving.note ? (
+                          <div style={{ padding: "8px 14px", background: "#fdf8ec", border: "1px solid #d97706", borderRadius: "8px", fontSize: "12px", color: "#b45309", fontWeight: "600" }}>{whatIfSaving.note}</div>
+                        ) : (
+                          <>
+                            <div style={{ padding: "10px 18px", background: T.euroPale, border: "2px solid #aed6f1", borderRadius: "8px", textAlign: "center" }}>
+                              <div style={{ fontSize: "10px", color: T.muted, textTransform: "uppercase" }}>Risparmio mensile</div>
+                              <div style={{ fontSize: "22px", fontWeight: "800", color: T.euro, marginTop: "2px" }}>€{whatIfSaving.saving.toFixed(2)}</div>
+                            </div>
+                            <div style={{ padding: "10px 18px", background: "#edf7f2", border: "2px solid #86efac", borderRadius: "8px", textAlign: "center" }}>
+                              <div style={{ fontSize: "10px", color: T.muted, textTransform: "uppercase" }}>Risparmio annuo</div>
+                              <div style={{ fontSize: "22px", fontWeight: "800", color: T.ok, marginTop: "2px" }}>€{whatIfSaving.annualized.toFixed(0)}</div>
+                            </div>
+                            <div style={{ padding: "10px 18px", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: "8px", textAlign: "center" }}>
+                              <div style={{ fontSize: "10px", color: T.muted, textTransform: "uppercase" }}>Differenziale</div>
+                              <div style={{ fontSize: "22px", fontWeight: "800", color: "#b8922a", marginTop: "2px" }}>{whatIfSaving.perMWh} €/MWh</div>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div style={{ background: "#fffbeb", border: "1.5px dashed #d97706", borderRadius: "10px", padding: "16px 24px", textAlign: "center", color: "#b45309", fontSize: "13px" }}>
+                💶 Inserisci i valori PUN (manuale o file GME) nella barra in alto per abilitare l'analisi costi completa — sprechi nascosti, costo per fascia, rischio shape, simulatore what-if.
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ── TAB 1: CRITICITÀ ── */}
+        {tab === 1 && (
+          <div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: "12px", marginBottom: "16px" }}>
+              {["F1", "F2", "F3"].map(f => {
+                const fPeaks = analysis.peaks.filter(p => getFascia(parseInt(p.quarterKey)) === f);
+                const fRec = fPeaks.filter(p => p.isRecurring).length;
+                return (
+                  <div key={f} style={{ background: "#fff", border: `1px solid ${T.border}`, borderLeft: `4px solid ${FASCIA_COLOR[f]}`, borderRadius: "10px", padding: "16px", boxShadow: "0 1px 4px rgba(0,0,0,.06)" }}>
+                    <div style={{ fontSize: "12px", fontWeight: "700", color: FASCIA_COLOR[f], textTransform: "uppercase", letterSpacing: "0.5px" }}>{f} · {FASCIA_LABEL[f]}</div>
+                    <div style={{ fontSize: "28px", fontWeight: "800", color: T.text, marginTop: "6px" }}>{fPeaks.length}</div>
+                    <div style={{ fontSize: "12px", color: T.muted }}>picchi totali · <strong style={{ color: FASCIA_COLOR[f] }}>{fRec} ricorrenti</strong></div>
+                    {effectivePun && <div style={{ fontSize: "12px", fontWeight: "700", color: FASCIA_COLOR[f], marginTop: "4px" }}>PUN {f}: {effectivePun[f]?.toFixed(2)} €/MWh</div>}
+                  </div>
+                );
+              })}
+            </div>
+
+            {analysis.clusters.length > 0 && (
+              <div style={{ background: "#fffbeb", border: "1px solid #fde68a", borderLeft: "4px solid #f59e0b", borderRadius: "10px", padding: "16px", marginBottom: "16px" }}>
+                <div style={{ fontSize: "13px", fontWeight: "700", color: "#92400e", marginBottom: "10px" }}>⚡ Cluster temporali — contemporaneità carichi rilevata</div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+                  {analysis.clusters.map((cl, i) => (
+                    <div key={i} style={{ background: "#fff", border: "1px solid #fcd34d", borderRadius: "8px", padding: "8px 14px" }}>
+                      <div style={{ fontSize: "13px", fontWeight: "700", fontFamily: "monospace", color: "#92400e" }}>{cl[0]} — {cl[cl.length - 1]}</div>
+                      <div style={{ fontSize: "11px", color: "#b45309" }}>{cl.length} quarti · fascia {getFascia(parseInt(cl[0]))}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div style={{ background: "#fff", border: `1px solid ${T.border}`, borderRadius: "12px", overflow: "hidden", boxShadow: "0 1px 4px rgba(0,0,0,.06)" }}>
+              <div style={{ padding: "16px 20px", borderBottom: `1px solid ${T.border}` }}>
+                <div style={{ fontSize: "14px", fontWeight: "700", color: T.text }}>Mappa criticità per slot quartorario</div>
+                <div style={{ fontSize: "12px", color: T.muted }}>Score basato su: ricorrenza, fascia tariffaria, tipo evento, frequenza</div>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "60px 60px 70px 80px 80px 80px 1fr", gap: "0", padding: "8px 16px", background: "#f8fafc", borderBottom: `1px solid ${T.border}` }}>
+                {["Slot", "Fascia", "Score", "Criticità", "Picchi", "Avv.", "Tipo eventi"].map(h => (
+                  <span key={h} style={{ fontSize: "10px", fontWeight: "600", color: T.muted, textTransform: "uppercase", letterSpacing: "0.4px" }}>{h}</span>
+                ))}
+              </div>
+              <div style={{ maxHeight: "480px", overflowY: "auto" }}>
+                {critMap.map((row, i) => (
+                  <div key={row.slot} style={{
+                    display: "grid", gridTemplateColumns: "60px 60px 70px 80px 80px 80px 1fr",
+                    gap: "0", padding: "9px 16px", alignItems: "center",
+                    background: i % 2 === 0 ? "#fff" : "#f8fafc",
+                    borderBottom: `1px solid ${T.border}`,
+                  }}>
+                    <span style={{ fontSize: "13px", fontWeight: "700", fontFamily: "monospace" }}>{row.slot}</span>
+                    <span style={{ fontSize: "11px", fontWeight: "700", color: FASCIA_COLOR[row.fascia], background: FASCIA_BG[row.fascia], padding: "2px 8px", borderRadius: "4px", display: "inline-block" }}>{row.fascia}</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <div style={{ width: `${Math.min(100, row.score * 8)}%`, height: "6px", background: scoreColor(row.score), borderRadius: "3px", minWidth: "4px" }} />
+                      <span style={{ fontSize: "12px", fontWeight: "700", color: scoreColor(row.score) }}>{row.score}</span>
+                    </div>
+                    <span style={{ fontSize: "10px", fontWeight: "700", padding: "2px 7px", borderRadius: "4px", background: scoreColor(row.score) + "18", color: scoreColor(row.score), display: "inline-block" }}>{scoreLabel(row.score)}</span>
+                    <span style={{ fontSize: "12px", color: row.pkCount > 0 ? "#dc2626" : T.muted, fontWeight: row.pkCount > 0 ? "700" : "400" }}>{row.pkCount > 0 ? `${row.pkCount} (${row.recurring ? "RIC." : "ISO."})` : "—"}</span>
+                    <span style={{ fontSize: "12px", color: row.rmCount > 0 ? "#8b5cf6" : T.muted, fontWeight: row.rmCount > 0 ? "700" : "400" }}>{row.rmCount > 0 ? row.rmCount : "—"}</span>
+                    <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+                      {row.events.map(ev => (
+                        <span key={ev} style={{ fontSize: "10px", padding: "2px 6px", borderRadius: "4px", background: EV_COLOR[ev] + "18", color: EV_COLOR[ev], fontWeight: "600", border: `1px solid ${EV_COLOR[ev]}30` }}>{EV_LABEL[ev]}</span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ── TAB 2: PIANO OTTIMIZZAZIONE ── */}
+        {tab === 2 && (
+          <div>
+            <div style={{ background: "linear-gradient(135deg,#1e3a5f,#2563eb)", borderRadius: "12px", padding: "20px 24px", marginBottom: "16px", display: "flex", flexWrap: "wrap", gap: "24px", alignItems: "center" }}>
+              <div style={{ flex: 1, minWidth: "200px" }}>
+                <div style={{ fontSize: "11px", color: "#93c5fd", fontWeight: "700", textTransform: "uppercase", letterSpacing: "0.5px" }}>Piano generato per</div>
+                <div style={{ fontSize: "20px", fontWeight: "800", color: "#fff", marginTop: "2px" }}>{STRUCTS[structType].icon} {STRUCTS[structType].label}</div>
+                <div style={{ fontSize: "12px", color: "#93c5fd", marginTop: "4px" }}>{actions.length} azioni generate · basate su {analysis.peakCount} picchi e {analysis.rampCount} avviamenti rilevati</div>
+              </div>
+              {[
+                ["Azioni CRITICHE", actions.filter(a => a.impact === "CRITICO").length, "#fca5a5"],
+                ["Azioni ALTE", actions.filter(a => a.impact === "ALTO").length, "#fed7aa"],
+                ["Azioni MEDIE", actions.filter(a => a.impact === "MEDIO").length, "#fde68a"],
+                ["Azioni BASSE", actions.filter(a => a.impact === "BASSO").length, "#bbf7d0"],
+              ].map(([lbl, n, col]) => n > 0 && (
+                <div key={lbl} style={{ textAlign: "center" }}>
+                  <div style={{ fontSize: "26px", fontWeight: "800", color: col }}>{n}</div>
+                  <div style={{ fontSize: "10px", color: "#93c5fd", textTransform: "uppercase", letterSpacing: "0.4px" }}>{lbl}</div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+              {actions.map((a, i) => {
+                const impactColor = a.impact === "CRITICO" ? "#dc2626" : a.impact === "ALTO" ? "#ea580c" : a.impact === "MEDIO" ? "#ca8a04" : "#16a34a";
+                const impactBg = a.impact === "CRITICO" ? "#fef2f2" : a.impact === "ALTO" ? "#fff7ed" : a.impact === "MEDIO" ? "#fefce8" : "#f0fdf4";
+                return (
+                  <div key={i} style={{ background: "#fff", border: `1px solid ${T.border}`, borderLeft: `4px solid ${impactColor}`, borderRadius: "10px", padding: "16px 20px", boxShadow: "0 1px 4px rgba(0,0,0,.05)" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px", flexWrap: "wrap" }}>
+                      <div style={{ flex: 1, minWidth: "220px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px", flexWrap: "wrap" }}>
+                          <span style={{ fontSize: "11px", fontWeight: "700", padding: "2px 8px", borderRadius: "4px", background: impactBg, color: impactColor }}>{a.impact}</span>
+                          <span style={{ fontSize: "11px", color: T.muted, background: "#f8fafc", padding: "2px 8px", borderRadius: "4px", border: `1px solid ${T.border}` }}>{a.category}</span>
+                          <span style={{ fontSize: "11px", fontWeight: "700", color: FASCIA_COLOR[a.fascia], background: FASCIA_BG[a.fascia], padding: "2px 8px", borderRadius: "4px" }}>{a.fascia}</span>
+                        </div>
+                        <div style={{ fontSize: "14px", fontWeight: "700", color: T.text, marginBottom: "6px" }}>{a.title}</div>
+                        <div style={{ fontSize: "13px", color: T.sub, lineHeight: "1.6" }}>{a.detail}</div>
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: "6px", alignItems: "flex-end", flexShrink: 0 }}>
+                        <div style={{ textAlign: "right" }}>
+                          <div style={{ fontSize: "10px", color: T.muted, textTransform: "uppercase", letterSpacing: "0.4px" }}>Risparmio</div>
+                          <div style={{ fontSize: "16px", color: "#16a34a" }}>{a.savings}</div>
+                        </div>
+                        <div style={{ textAlign: "right" }}>
+                          <div style={{ fontSize: "10px", color: T.muted, textTransform: "uppercase", letterSpacing: "0.4px" }}>Sforzo</div>
+                          <div style={{ fontSize: "12px", fontWeight: "700", color: a.effort === "Basso" ? "#16a34a" : a.effort === "Medio" ? "#d97706" : "#dc2626" }}>{a.effort}</div>
+                        </div>
+                        <div style={{ width: "32px", height: "32px", borderRadius: "50%", background: `${impactColor}18`, border: `2px solid ${impactColor}40`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "13px", fontWeight: "800", color: impactColor }}>
+                          {i + 1}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {actions.length === 0 && (
+              <div style={{ textAlign: "center", padding: "60px", color: T.muted, fontSize: "15px" }}>
+                ✅ Nessuna criticità rilevante. Inserisci la potenza contrattuale per analisi più precise.
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ── TAB 3: CARICHI STRUTTURA ── */}
+        {tab === 3 && (
+          <div>
+            <div style={{ background: "linear-gradient(135deg,#1e3a5f,#2563eb)", borderRadius: "12px", padding: "16px 24px", marginBottom: "16px", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "12px" }}>
+              <div>
+                <div style={{ fontSize: "11px", color: "#93c5fd", fontWeight: "700", textTransform: "uppercase", letterSpacing: "0.5px" }}>Profilo energetico</div>
+                <div style={{ fontSize: "18px", fontWeight: "800", color: "#fff" }}>{STRUCTS[structType].icon} {STRUCTS[structType].label}</div>
+                <div style={{ fontSize: "12px", color: "#93c5fd", marginTop: "2px" }}>{getLoads(structType).length} carichi · Potenza totale installata <strong style={{ color: "#fde68a" }}>{totalKW.toFixed(1)} kW</strong></div>
+              </div>
+              <button onClick={() => setLoads(prev => ({ ...prev, [structType]: defaultLoads[structType] ?? [] }))}
+                style={{ padding: "7px 16px", background: "rgba(255,255,255,0.12)", border: "1px solid rgba(255,255,255,0.25)", borderRadius: "7px", color: "#e2e8f0", fontSize: "12px", cursor: "pointer" }}>
+                ↺ Ripristina default
+              </button>
+            </div>
+
+            <div style={{ display: "flex", gap: "16px", marginBottom: "12px", fontSize: "12px", color: T.sub, flexWrap: "wrap" }}>
+              <span>Priorità:</span>
+              <span>🔴 Critica — non interrompibile</span>
+              <span>🟡 Media — sheddable con ritardo</span>
+              <span>🟢 Bassa — liberamente gestibile</span>
+            </div>
+
+            <div style={{ background: "#fff", border: `1px solid ${T.border}`, borderRadius: "12px", overflow: "hidden", marginBottom: "16px", boxShadow: "0 1px 4px rgba(0,0,0,.06)" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 100px 80px 70px 90px 110px 40px", gap: "0", padding: "8px 16px", background: "#f8fafc", borderBottom: `1px solid ${T.border}` }}>
+                {["Carico / Apparecchio", "Tipo", "kW/unità", "Qtà", "kW tot.", "Priorità", ""].map(h => (
+                  <span key={h} style={{ fontSize: "10px", fontWeight: "600", color: T.muted, textTransform: "uppercase", letterSpacing: "0.4px" }}>{h}</span>
+                ))}
+              </div>
+              {getLoads(structType).map((l, i) => (
+                <div key={i} style={{ display: "grid", gridTemplateColumns: "1fr 100px 80px 70px 90px 110px 40px", gap: "0", padding: "9px 16px", alignItems: "center", background: i % 2 === 0 ? "#fff" : "#f8fafc", borderBottom: `1px solid ${T.border}` }}>
+                  <input value={l.nome} onChange={e => setStructLoads(structType, ls => ls.map((x, j) => j === i ? { ...x, nome: e.target.value } : x))}
+                    style={{ fontSize: "13px", fontWeight: "600", border: "none", background: "transparent", color: T.text, width: "100%", padding: "2px 0" }} />
+                  <select value={l.tipo} onChange={e => setStructLoads(structType, ls => ls.map((x, j) => j === i ? { ...x, tipo: e.target.value } : x))}
+                    style={{ fontSize: "11px", border: `1px solid ${T.border}`, borderRadius: "5px", padding: "3px 5px", background: "#f8fafc", color: T.sub }}>
+                    {tipoOptions.map(t => <option key={t} value={t}>{t}</option>)}
+                  </select>
+                  <input type="number" min="0" step="0.1" value={l.kw} onChange={e => setStructLoads(structType, ls => ls.map((x, j) => j === i ? { ...x, kw: parseFloat(e.target.value) || 0 } : x))}
+                    style={{ fontSize: "13px", border: `1px solid ${T.border}`, borderRadius: "5px", padding: "3px 6px", width: "60px", textAlign: "right", background: "#fff" }} />
+                  <input type="number" min="1" value={l.qty || 1} onChange={e => setStructLoads(structType, ls => ls.map((x, j) => j === i ? { ...x, qty: parseInt(e.target.value) || 1 } : x))}
+                    style={{ fontSize: "13px", fontWeight: "700", border: `1.5px solid #3b82f6`, borderRadius: "5px", padding: "3px 6px", width: "50px", textAlign: "center", color: "#2563eb", background: "#eff6ff" }} />
+                  <span style={{ fontSize: "13px", fontWeight: "700", color: "#0f172a" }}>{((l.kw || 0) * (l.qty || 1)).toFixed(1)} kW</span>
+                  <select value={l.pri} onChange={e => setStructLoads(structType, ls => ls.map((x, j) => j === i ? { ...x, pri: parseInt(e.target.value) } : x))}
+                    style={{ fontSize: "11px", border: `1px solid ${T.border}`, borderRadius: "5px", padding: "3px 5px", background: l.pri === 1 ? "#fef2f2" : l.pri === 2 ? "#fefce8" : "#f0fdf4", color: l.pri === 1 ? "#dc2626" : l.pri === 2 ? "#ca8a04" : "#16a34a", fontWeight: "700" }}>
+                    {Object.entries(priLabels).map(([v, lbl]) => <option key={v} value={v}>{lbl}</option>)}
+                  </select>
+                  <button onClick={() => setStructLoads(structType, ls => ls.filter((_, j) => j !== i))}
+                    style={{ background: "transparent", border: "1px solid #fca5a5", borderRadius: "5px", color: "#dc2626", cursor: "pointer", fontSize: "14px", fontWeight: "700", padding: "2px 6px" }}>×</button>
+                </div>
+              ))}
+              {getLoads(structType).length === 0 && (
+                <div style={{ padding: "32px", textAlign: "center", color: T.muted, fontSize: "13px" }}>Nessun carico. Aggiungine uno qui sotto.</div>
+              )}
+            </div>
+
+            <div style={{ background: "#fff", border: `1px solid ${T.border}`, borderRadius: "12px", padding: "16px 20px", boxShadow: "0 1px 4px rgba(0,0,0,.06)" }}>
+              <div style={{ fontSize: "13px", fontWeight: "700", color: T.text, marginBottom: "12px" }}>➕ Aggiungi carico</div>
+              <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", alignItems: "flex-end" }}>
+                <div>
+                  <div style={{ fontSize: "11px", color: T.muted, marginBottom: "4px", fontWeight: "600" }}>Nome</div>
+                  <input value={newLoad.nome} onChange={e => setNewLoad(p => ({ ...p, nome: e.target.value }))}
+                    placeholder="es. Forno combinato" style={{ padding: "7px 10px", border: `1.5px solid ${T.border}`, borderRadius: "7px", fontSize: "13px", width: "200px" }} />
+                </div>
+                <div>
+                  <div style={{ fontSize: "11px", color: T.muted, marginBottom: "4px", fontWeight: "600" }}>Tipo</div>
+                  <select value={newLoad.tipo} onChange={e => setNewLoad(p => ({ ...p, tipo: e.target.value }))}
+                    style={{ padding: "7px 10px", border: `1.5px solid ${T.border}`, borderRadius: "7px", fontSize: "13px", background: "#fff" }}>
+                    {tipoOptions.map(t => <option key={t} value={t}>{t}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <div style={{ fontSize: "11px", color: T.muted, marginBottom: "4px", fontWeight: "600" }}>kW/unità</div>
+                  <input type="number" min="0" step="0.1" value={newLoad.kw} onChange={e => setNewLoad(p => ({ ...p, kw: e.target.value }))}
+                    placeholder="es. 12" style={{ padding: "7px 10px", border: `1.5px solid ${T.border}`, borderRadius: "7px", fontSize: "13px", width: "90px" }} />
+                </div>
+                <div>
+                  <div style={{ fontSize: "11px", color: T.muted, marginBottom: "4px", fontWeight: "600" }}>Qtà</div>
+                  <input type="number" min="1" value={newLoad.qty} onChange={e => setNewLoad(p => ({ ...p, qty: parseInt(e.target.value) || 1 }))}
+                    style={{ padding: "7px 10px", border: `1.5px solid #3b82f6`, borderRadius: "7px", fontSize: "13px", width: "70px", color: "#2563eb", fontWeight: "700" }} />
+                </div>
+                <div>
+                  <div style={{ fontSize: "11px", color: T.muted, marginBottom: "4px", fontWeight: "600" }}>Priorità</div>
+                  <select value={newLoad.pri} onChange={e => setNewLoad(p => ({ ...p, pri: parseInt(e.target.value) }))}
+                    style={{ padding: "7px 10px", border: `1.5px solid ${T.border}`, borderRadius: "7px", fontSize: "13px", background: "#fff" }}>
+                    {Object.entries(priLabels).map(([v, lbl]) => <option key={v} value={v}>{lbl}</option>)}
+                  </select>
+                </div>
+                <button onClick={() => {
+                  if (!newLoad.nome || !newLoad.kw) return;
+                  setStructLoads(structType, ls => [...ls, { ...newLoad, kw: parseFloat(newLoad.kw), qty: newLoad.qty || 1 }]);
+                  setNewLoad({ nome: "", tipo: "HVAC", kw: "", qty: 1, pri: 2 });
+                }} style={{ padding: "8px 20px", background: "#2563eb", border: "none", borderRadius: "7px", color: "#fff", fontSize: "13px", fontWeight: "700", cursor: "pointer", boxShadow: "0 2px 8px rgba(37,99,235,0.3)" }}>
+                  Aggiungi
+                </button>
+              </div>
+            </div>
+
+            <div style={{ marginTop: "16px", display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(160px,1fr))", gap: "10px" }}>
+              {tipoOptions.filter(t => getLoads(structType).some(l => l.tipo === t)).map(t => {
+                const kw = getLoads(structType).filter(l => l.tipo === t).reduce((a, l) => a + (l.kw || 0) * (l.qty || 1), 0);
+                const pct = totalKW > 0 ? (kw / totalKW * 100).toFixed(0) : 0;
+                return (
+                  <div key={t} style={{ background: "#fff", border: `1px solid ${T.border}`, borderRadius: "10px", padding: "12px 14px", boxShadow: "0 1px 4px rgba(0,0,0,.05)" }}>
+                    <div style={{ fontSize: "11px", fontWeight: "700", color: T.muted, textTransform: "uppercase", letterSpacing: "0.4px" }}>{t}</div>
+                    <div style={{ fontSize: "20px", fontWeight: "800", color: T.text, marginTop: "4px" }}>{kw.toFixed(1)} kW</div>
+                    <div style={{ marginTop: "6px", height: "4px", background: T.border, borderRadius: "2px" }}>
+                      <div style={{ width: `${pct}%`, height: "100%", background: "#3b82f6", borderRadius: "2px" }} />
+                    </div>
+                    <div style={{ fontSize: "11px", color: T.muted, marginTop: "3px" }}>{pct}% del totale</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
